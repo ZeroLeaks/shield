@@ -24,6 +24,7 @@ import { harden } from "../harden";
 import { createCanary } from "../output";
 import { ShieldCallbackHandler, shieldChatModel } from "../providers/langchain";
 import { fakeAwsKeyId, fakeGitHubToken } from "./fake-secrets";
+import { rejection } from "./helpers";
 import { ESCALATED, settlesNow, slowDetector } from "./slow-detector";
 
 const SYSTEM_PROMPT =
@@ -73,15 +74,6 @@ async function collect(stream: AsyncIterable<AIMessageChunk>) {
 
 const joined = (chunks: AIMessageChunk[]): string =>
   chunks.map((chunk) => chunk.text).join("");
-
-async function rejection(promise: Promise<unknown>): Promise<unknown> {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error("expected a rejection");
-}
 
 describe("shieldChatModel", () => {
   it("keeps the model's type and class", () => {

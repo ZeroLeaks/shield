@@ -3,10 +3,10 @@ import { z } from "zod";
 import { ToolPolicyError } from "../errors";
 import {
   createToolPolicy,
-  globMatch,
   guessToolLabels,
   type ToolPolicyDecision,
 } from "../policy";
+import { globMatch } from "../policy/names";
 import { planPattern } from "../policy/pattern";
 import { validateSchema } from "../policy/schema";
 import { fakeGitHubToken } from "./fake-secrets";
@@ -851,9 +851,12 @@ describe("pattern", () => {
     ["^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$", 3, 101],
     ["^\\d{1,100}\\d*$", 2, 1024],
     ["^a|b+", 2, 1024],
-  ])("runs %s on strings up to 2^(20/%i) characters", (pattern, degree, max) => {
-    expect(planPattern(pattern)).toMatchObject({ degree, maxLength: max });
-  });
+  ])(
+    "runs %s on strings up to 2^(20/%i) characters",
+    (pattern, degree, max) => {
+      expect(planPattern(pattern)).toMatchObject({ degree, maxLength: max });
+    }
+  );
 
   it("fails a string too long to check, and bounds the work below that", () => {
     const schema = { pattern: "^\\d*\\d*\\d*x$" };

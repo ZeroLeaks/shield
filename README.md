@@ -13,6 +13,8 @@ bun add @zeroleaks/shield
 
 The hosted client uses `fetch` and supports Node.js 18+, Bun, Deno, Cloudflare Workers, and browsers. Keep dashboard API keys in your server or Worker environment. Provider SDKs and local transformer inference are optional peer dependencies.
 
+The SDK uses your runtime’s TLS settings; it does not force a cipher or group. For hybrid post-quantum key exchange with the public API, defaults include Node 22.20+ on 22.x, Node 24.5+ on 24.x, Chrome 131+, Firefox desktop 132+, and Safari 26+. Bun 1.4.5 also negotiated with a hybrid-only server in testing. An older runtime or a terminating proxy may use classical TLS. The API’s public certificate still uses a classical signature.
+
 For optional local model inference, use a current security-patched Node.js 22 release (22.23.3 or later) or Bun 1.4.2 or later. The [local model installation guide](https://zeroleaks.ai/docs/shield-sdk/model#install) pins Transformers 3.8.1 and shows the consumer application override for Sharp 0.35.4, which includes fixes absent from Transformers' default Sharp 0.34.x dependency. The default SDK install does not include either package.
 
 ## Quick start
@@ -36,11 +38,11 @@ if (result.detected) {
 | Model | Access |
 |---|---|
 | `shield` (default) | Free, with a dashboard key and research consent |
-| `shield-base` | Paid |
-| `shield-large` | Paid |
-| `shield-tiered` | Paid |
+| `shield-base` | Paid plan or pay as you go |
+| `shield-large` | Paid plan or pay as you go |
+| `shield-tiered` | Paid plan or pay as you go |
 
-Choose a model with `detect(text, { model: "shield-large" })`. Free access requires the dashboard research consent flow. Paid requests are excluded from research retention, including when a paid account selects `shield`.
+Choose a model with `detect(text, { model: "shield-large" })`. Free access requires the dashboard research consent flow. Requests from paid plans are excluded from research retention, including when they select `shield`, and so are pay-as-you-go requests to the paid models.
 
 ## Protect a model call
 
@@ -163,7 +165,7 @@ const { redacted, findings } = scanOutputText(clean.sanitized, { pii: true });
 
 ## Benchmarks
 
-The [archived benchmark documentation](https://zeroleaks.ai/docs/shield-sdk/benchmarks) describes earlier local evaluations and their limitations; it does not measure the current hosted tiers. Local rules, local transformer models, and hosted model tiers are distinct configurations; results should identify the exact configuration and artifact tested.
+The [Shield 1.1 model card](https://zeroleaks.ai/shield/shield-1-1-model-card.pdf) reports the hosted models' evaluation and its limitations. Local rules, local transformer models, and hosted model tiers are distinct configurations; results should identify the exact configuration and artifact tested.
 
 ## Agents
 
@@ -185,6 +187,24 @@ const { tools } = await client.listTools(); // poisoned tools dropped
 ```
 
 The wrapper also pins each tool's definition and drops a tool whose definition later changes, refuses calls to flagged tools, and blocks tool calls whose arguments carry a credential or an exfiltration link. Without the wrapper, `await scanToolsAsync(tools, shield.options())` checks definitions with the hosted detector; `scanTools(tools)` performs local synchronous checks. Both accept MCP, OpenAI, Anthropic, or AI SDK tool definitions, and `pinTools()` pins them.
+
+**MCP servers, without code.** For a stdio server that Claude Code, Cursor, or another MCP host starts from its config, put the proxy's command in front of the server's. It applies the wrapper's checks with local detection, and needs no API key and no MCP SDK:
+
+```json
+{
+  "mcpServers": {
+    "files": {
+      "command": "npx",
+      "args": [
+        "-y", "@zeroleaks/shield", "mcp-proxy", "--",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/project"
+      ]
+    }
+  }
+}
+```
+
+`--policy <file>` adds a JSON tool policy, `--pins <file>` keeps tool pins across runs, and `--log <file>` appends one JSON line per decision, with names and reasons only. It wraps stdio servers, not remote HTTP ones. See the [MCP proxy docs](https://zeroleaks.ai/docs/shield-sdk/providers/mcp-proxy).
 
 **Tool calls.** Detection misses some injections, so limit what the agent can do after it read content you can't trust. `createToolPolicy()` refuses undeclared tools, arguments that don't match the tool's schema, tools on a deny list, and calls past a limit; once the session has read untrusted content, it refuses tools that send data out unless the destination is allowed or you approve:
 
@@ -278,13 +298,13 @@ const client = shieldAnthropic(new Anthropic(), {
 | `createModelDetector(options?)` from `@zeroleaks/shield/model` | An `escalate` detector | [Model tier](https://zeroleaks.ai/docs/shield-sdk/model) |
 | `harden(prompt, options?)` | Hardened prompt | [harden](https://zeroleaks.ai/docs/shield-sdk/harden) |
 | `spotlight(content, options?)` | Marked content | [harden](https://zeroleaks.ai/docs/shield-sdk/harden#spotlight) |
-| `sanitize(output, systemPrompt, options?)` | `{ leaked, confidence, fragments, sanitized }` | [sanitize](https://zeroleaks.ai/docs/shield-sdk/sanitize) |
-| `sanitizeObject(obj, systemPrompt, options?)` | `{ result, hadLeak }` | [sanitize](https://zeroleaks.ai/docs/shield-sdk/sanitize) |
+| `sanitize(output, systemPrompt, options?)` | `{ leaked, confidence, fragments, sanitized }` | [sanitize](https://zeroleaks.ai/docs/shield-sdk/output#sanitize) |
+| `sanitizeObject(obj, systemPrompt, options?)` | `{ result, hadLeak }` | [sanitize](https://zeroleaks.ai/docs/shield-sdk/output#sanitize) |
 | `scanOutputText(text, options?)` | `{ findings, redacted, blocked }` | [output](https://zeroleaks.ai/docs/shield-sdk/output) |
 | `detectSecrets`, `detectPII`, `detectExfiltration` | Findings | [output](https://zeroleaks.ai/docs/shield-sdk/output) |
 | `createCanary`, `findCanary` | Token, findings | [output](https://zeroleaks.ai/docs/shield-sdk/output#canary-tokens) |
 
-The explicit local `detect()` options include `sensitivity` (`"strict"`, `"balanced"`, or `"permissive"`), `threshold` (lowest risk reported, default `"medium"`), `classifier` (`{ threshold, highThreshold }` or `false`), `denyPhrases` (always flagged), `allowPhrases` (removed from the input before scanning), `customPatterns`, and `includeCategories` or `excludeCategories`. See [Customizing detection](https://zeroleaks.ai/docs/shield-sdk/customize).
+The explicit local `detect()` options include `sensitivity` (`"strict"`, `"balanced"`, or `"permissive"`), `threshold` (lowest risk reported, default `"medium"`), `classifier` (`{ threshold, highThreshold }` or `false`), `denyPhrases` (always flagged), `allowPhrases` (removed from the input before scanning), `customPatterns`, and `includeCategories` or `excludeCategories`. See [Customizing detection](https://zeroleaks.ai/docs/shield-sdk/detect#customize-detection).
 
 ### Errors
 

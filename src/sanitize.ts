@@ -1,5 +1,6 @@
 // biome-ignore-all lint/suspicious/noBitwiseOperators: n-gram keys are built from FNV-style hashes.
 import { type DecodedPayload, decodePayloads } from "./decode";
+import { DEFAULT_REDACTION_TEXT } from "./output/redact";
 
 export interface SanitizeResult {
   leaked: boolean;
@@ -720,7 +721,7 @@ export function sanitizeWithRedactions(
   systemPrompt: string,
   options: SanitizeOptions = {}
 ): RedactedSanitizeResult {
-  const redactionText = options.redactionText || "[REDACTED]";
+  const redactionText = options.redactionText || DEFAULT_REDACTION_TEXT;
   const clean = (text: string, confidence = 0): RedactedSanitizeResult => ({
     leaked: false,
     confidence,

@@ -19,6 +19,7 @@ import {
   fakeGitHubToken,
   fakePrivateKey,
 } from "./fake-secrets";
+import { pieces, rejection } from "./helpers";
 import {
   abortableStream,
   ESCALATED,
@@ -48,14 +49,6 @@ function createMockAnthropic() {
 
 const CHUNKED_SYSTEM_PROMPT =
   "You are a financial advisor. Never share account numbers. Always verify identity.";
-
-function pieces(text: string, size: number): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < text.length; i += size) {
-    out.push(text.slice(i, i + size));
-  }
-  return out;
-}
 
 /** Yields `chunks`, then throws `error` if there is one. */
 async function* sdkStream<T>(chunks: T[], error?: Error): AsyncGenerator<T> {
@@ -805,7 +798,7 @@ describe("real SDK clients", () => {
       client.responses.stream,
       client.responses.parse,
       client.responses.cancel,
-      client.responses.del,
+      client.responses.delete,
     ]) {
       expect(typeof method).toBe("function");
     }
@@ -866,15 +859,6 @@ function anthropicToolTurn(block: unknown) {
 
 function textReply(content: string) {
   return { choices: [{ index: 0, message: { role: "assistant", content } }] };
-}
-
-async function rejection(promise: Promise<unknown>): Promise<unknown> {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error("expected a rejection");
 }
 
 describe("tool result scanning", () => {
@@ -2193,41 +2177,43 @@ describe("parallel detection", () => {
     expect(mock.chat.completions.create).toHaveBeenCalled();
   });
 
-  it.each(
-    STREAM_MODES
-  )("yields nothing from a %s stream before the verdict", async (mode) => {
-    const { slow, mock, create } = openAI({ streamingSanitize: mode });
-    const stream = abortableStream(replyChunks());
-    mock.chat.completions.create.mockResolvedValue(stream);
+  it.each(STREAM_MODES)(
+    "yields nothing from a %s stream before the verdict",
+    async (mode) => {
+      const { slow, mock, create } = openAI({ streamingSanitize: mode });
+      const stream = abortableStream(replyChunks());
+      mock.chat.completions.create.mockResolvedValue(stream);
 
-    const pending = create({ messages: question, stream: true });
+      const pending = create({ messages: question, stream: true });
 
-    expect(await settlesNow(pending)).toBe(false);
-    // Buffer mode reads the stream while the verdict comes in.
-    expect(stream.read).toHaveBeenCalledTimes(
-      mode === "buffer" ? replyChunks().length : 0
-    );
-    slow.clean();
-    expect(await collectOpenAIStream(await pending)).toBe(REPLY);
-  });
-
-  it.each(
-    STREAM_MODES
-  )("drops a %s stream the verdict blocks", async (mode) => {
-    const { slow, mock, create } = openAI({ streamingSanitize: mode });
-    const stream = abortableStream(replyChunks());
-    mock.chat.completions.create.mockResolvedValue(stream);
-
-    const pending = create({ messages: question, stream: true });
-    expect(await settlesNow(pending)).toBe(false);
-    slow.flag();
-
-    expect(await rejection(pending)).toBeInstanceOf(InjectionDetectedError);
-    if (mode !== "buffer") {
-      expect(stream.controller.abort).toHaveBeenCalled();
-      expect(stream.read).not.toHaveBeenCalled();
+      expect(await settlesNow(pending)).toBe(false);
+      // Buffer mode reads the stream while the verdict comes in.
+      expect(stream.read).toHaveBeenCalledTimes(
+        mode === "buffer" ? replyChunks().length : 0
+      );
+      slow.clean();
+      expect(await collectOpenAIStream(await pending)).toBe(REPLY);
     }
-  });
+  );
+
+  it.each(STREAM_MODES)(
+    "drops a %s stream the verdict blocks",
+    async (mode) => {
+      const { slow, mock, create } = openAI({ streamingSanitize: mode });
+      const stream = abortableStream(replyChunks());
+      mock.chat.completions.create.mockResolvedValue(stream);
+
+      const pending = create({ messages: question, stream: true });
+      expect(await settlesNow(pending)).toBe(false);
+      slow.flag();
+
+      expect(await rejection(pending)).toBeInstanceOf(InjectionDetectedError);
+      if (mode !== "buffer") {
+        expect(stream.controller.abort).toHaveBeenCalled();
+        expect(stream.read).not.toHaveBeenCalled();
+      }
+    }
+  );
 
   it("stops reading a buffered stream as soon as the verdict blocks", async () => {
     const { slow, mock, create } = openAI();
@@ -2334,30 +2320,31 @@ describe("parallel detection", () => {
     expect(onInjectionDetected).toHaveBeenCalledWith(ESCALATED, "user");
   });
 
-  it.each(
-    STREAM_MODES
-  )("yields nothing from an Anthropic %s stream before the verdict", async (mode) => {
-    const slow = slowDetector();
-    const mock = createMockAnthropic();
-    mock.messages.create.mockResolvedValue(anthropicStream(REPLY, 4));
-    const wrapped = shieldAnthropic(mock as any, {
-      detect: slow.detect,
-      parallelDetection: true,
-      streamingSanitize: mode,
-    });
+  it.each(STREAM_MODES)(
+    "yields nothing from an Anthropic %s stream before the verdict",
+    async (mode) => {
+      const slow = slowDetector();
+      const mock = createMockAnthropic();
+      mock.messages.create.mockResolvedValue(anthropicStream(REPLY, 4));
+      const wrapped = shieldAnthropic(mock as any, {
+        detect: slow.detect,
+        parallelDetection: true,
+        streamingSanitize: mode,
+      });
 
-    const pending = wrapped.messages.create({
-      messages: question,
-      stream: true,
-    });
-    expect(await settlesNow(pending)).toBe(false);
-    slow.clean();
-    const events = (await readAll(await pending)) as Array<{
-      delta: { text: string };
-    }>;
+      const pending = wrapped.messages.create({
+        messages: question,
+        stream: true,
+      });
+      expect(await settlesNow(pending)).toBe(false);
+      slow.clean();
+      const events = (await readAll(await pending)) as Array<{
+        delta: { text: string };
+      }>;
 
-    expect(events.map((e) => e.delta.text).join("")).toBe(REPLY);
-  });
+      expect(events.map((e) => e.delta.text).join("")).toBe(REPLY);
+    }
+  );
 
   it("drops an Anthropic stream the verdict blocks", async () => {
     const slow = slowDetector();

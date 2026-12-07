@@ -7,7 +7,9 @@ export {
 export {
   type Classification,
   createLocalClassifier,
+  type HighlightedClassification,
   type LocalClassifier,
   type ShieldModel,
 } from "./classifier";
 export { createShieldServer, type ShieldServerOptions } from "./http";
+export type { Span, SpanMethod, SpanReport } from "./spans";

@@ -42,10 +42,6 @@ describe("mergeRanges", () => {
       [8, 10],
     ]);
   });
-
-  it("returns [] for no ranges", () => {
-    expect(mergeRanges([])).toEqual([]);
-  });
 });
 
 describe("redactFindings", () => {

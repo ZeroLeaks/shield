@@ -209,6 +209,11 @@ export interface ModelScoreDetails {
 export interface DetailedModelDetector extends ModelDetector {
   /** Scores once and reports tokenizer usage and the bounded window coverage. */
   scoreDetails(input: string, signal?: AbortSignal): Promise<ModelScoreDetails>;
+  /**
+   * Scores several texts with the windows `score` uses for each, packing
+   * windows of different texts into the same native batches.
+   */
+  scoreMany(inputs: string[], signal?: AbortSignal): Promise<number[]>;
   /** Release native sessions after all requests have drained. */
   dispose(): Promise<void>;
 }
@@ -578,6 +583,48 @@ async function scoreBatch(
   return best;
 }
 
+/**
+ * The highest probability over each text's windows, as `scoreBatch` gives
+ * for one text. Windows of different texts share native batches, ordered by
+ * length so that little of each batch is padding.
+ */
+async function scoreGroups(
+  loaded: LoadedModel,
+  groups: number[][][],
+  signal?: AbortSignal
+): Promise<number[]> {
+  const best = groups.map(() => 0);
+  const rows = groups
+    .flatMap((bodies, owner) =>
+      bodies.map((body) => ({
+        owner,
+        row: [...loaded.head, ...body, ...loaded.tail],
+      }))
+    )
+    .filter(({ row }) => row.length > 0)
+    .sort((a, b) => a.row.length - b.row.length);
+  for (let i = 0; i < rows.length; i += loaded.batchWindows) {
+    signal?.throwIfAborted();
+    const batch = rows.slice(i, i + loaded.batchWindows);
+    const release = await loaded.scheduler?.acquire(signal);
+    let scores: number[];
+    try {
+      signal?.throwIfAborted();
+      scores = await scoreRows(
+        loaded,
+        batch.map(({ row }) => row)
+      );
+    } finally {
+      release?.();
+    }
+    signal?.throwIfAborted();
+    for (const [k, { owner }] of batch.entries()) {
+      best[owner] = Math.max(best[owner], scores[k]);
+    }
+  }
+  return best;
+}
+
 async function scoreRows(
   loaded: LoadedModel,
   rows: number[][]
@@ -703,6 +750,21 @@ export function createModelDetector(
       },
     };
   };
+  const scoreMany = async (
+    inputs: string[],
+    signal?: AbortSignal
+  ): Promise<number[]> => {
+    signal?.throwIfAborted();
+    const loaded = await load();
+    signal?.throwIfAborted();
+    return scoreGroups(
+      loaded,
+      inputs.map(
+        (input) => prepareWindows(loaded, input, options, profile).bodies
+      ),
+      signal
+    );
+  };
 
   return Object.assign(
     detectorFrom(
@@ -715,6 +777,7 @@ export function createModelDetector(
     ),
     {
       scoreDetails,
+      scoreMany,
       async dispose(): Promise<void> {
         if (disposed) {
           return;

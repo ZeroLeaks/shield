@@ -1,4 +1,9 @@
+import { readFileSync } from "node:fs";
 import { defineConfig } from "tsup";
+
+const { version } = JSON.parse(
+  readFileSync(new URL("./package.json", import.meta.url), "utf8")
+) as { version: string };
 
 export default defineConfig({
   entry: {
@@ -16,6 +21,8 @@ export default defineConfig({
     "providers/mcp": "src/providers/mcp.ts",
     "providers/openai-agents": "src/providers/openai-agents.ts",
     model: "src/model/index.ts",
+    // The `zeroleaks-shield` bin. Its shebang is kept, and tsup marks the output executable.
+    cli: "src/cli.ts",
   },
   format: ["cjs", "esm"],
   dts: true,
@@ -28,6 +35,8 @@ export default defineConfig({
   // ES2019 makes esbuild compile `??` and `?.` inline. With ES2020 they
   // survive to the CommonJS conversion, which turns them into closures.
   target: "es2019",
+  // What `zeroleaks-shield --version` prints.
+  define: { __SHIELD_VERSION__: JSON.stringify(version) },
   esbuildOptions(options) {
     // Keeps the weights and other sources out of the source maps.
     options.sourcesContent = false;

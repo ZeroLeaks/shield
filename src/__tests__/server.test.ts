@@ -1,5 +1,6 @@
 import { once } from "node:events";
 import { Agent, request as httpRequest, type Server } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LocalClassifier } from "../server/classifier";
 import {
@@ -7,6 +8,10 @@ import {
   type ShieldHttpServer,
   type ShieldServerOptions,
 } from "../server/http";
+import {
+  ModelRequestError,
+  ModelUnavailableError,
+} from "../server/model-errors";
 
 const TOKEN = "private-test-token-with-at-least-32-characters";
 const RESULT = {
@@ -80,6 +85,54 @@ afterEach(async () => {
 });
 
 describe("private inference HTTP boundary", () => {
+  it("answers 503 for a restarting worker or a failed request and stays ready", async () => {
+    let failure: Error | undefined;
+    const url = await serve({
+      revision: "revision",
+      ready: () => true,
+      workers: () => [
+        {
+          worker: "base:ensemble",
+          state: failure ? "restarting" : "ready",
+          restarts: failure ? 1 : 0,
+          failures: failure ? { stall: 1 } : {},
+          tokenizer_respawns: 2,
+        },
+      ],
+      classify: () =>
+        failure ? Promise.reject(failure) : Promise.resolve(RESULT),
+    });
+    for (const [error, code] of [
+      [new ModelUnavailableError(), "inference_unavailable"],
+      [new ModelRequestError(), "inference_failed"],
+    ] as const) {
+      failure = error;
+      const response = await post(url, { model: "shield", input: ["text"] });
+      expect(response.status).toBe(503);
+      expect(response.headers.get("retry-after")).toBe("1");
+      expect(await response.json()).toEqual({ error: { code } });
+      const health = await fetch(`${url}/healthz`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(health.status).toBe(200);
+      const state = await metrics(url);
+      expect(state.ready).toBe(true);
+      expect(state.workers).toEqual([
+        {
+          worker: "base:ensemble",
+          state: "restarting",
+          restarts: 1,
+          failures: { stall: 1 },
+          tokenizer_respawns: 2,
+        },
+      ]);
+    }
+    failure = undefined;
+    expect((await post(url, { model: "shield", input: ["text"] })).status).toBe(
+      200
+    );
+  });
+
   it("frames JSON with its UTF-8 byte length", async () => {
     const revision = "révision–東京";
     const url = await serve({
@@ -541,5 +594,216 @@ describe("private inference HTTP boundary", () => {
     release?.();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(classify).toHaveBeenCalledTimes(1);
+  });
+
+  const SPANS = {
+    spans: [],
+    span_coverage: { truncated: false, segments: 0, max_segments: 64 },
+    span_status: "complete" as const,
+    span_method: "segments" as const,
+    span_ms: 0,
+    span_fallback: false,
+  };
+  const spanPost = (
+    url: string,
+    body: unknown,
+    headers: Record<string, string> = {}
+  ): Promise<Response> =>
+    fetch(`${url}/classify`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TOKEN}`,
+        "content-type": "application/json",
+        "x-shield-spans": "1",
+        ...headers,
+      },
+      body: JSON.stringify(body),
+    });
+
+  it("asks for highlighting only through the private opt-in header", async () => {
+    const classify = vi.fn(async (..._args: unknown[]) => RESULT);
+    const highlight = vi.fn(
+      async (..._args: unknown[]) => SPANS as typeof SPANS
+    );
+    const url = await serve({ revision: "revision", classify, highlight });
+    const body = { model: "shield-large", input: ["text"] };
+    const plain = await post(url, body);
+    expect(await plain.json()).toEqual({
+      model: "shield-large",
+      model_revision: "revision",
+      results: [RESULT],
+    });
+    expect(classify.mock.calls[0]).toHaveLength(3);
+    expect(highlight).not.toHaveBeenCalled();
+    const highlighted = await spanPost(url, body);
+    expect((await highlighted.json()).results).toEqual([
+      { ...RESULT, ...SPANS },
+    ]);
+    expect(classify.mock.calls[1]).toHaveLength(3);
+    expect(highlight.mock.calls[0]?.[2]).toEqual(RESULT);
+    expect(highlight.mock.calls[0]?.[3]).toMatchObject({ method: "segments" });
+    // Without debug mode a client cannot choose the method.
+    expect(
+      (await spanPost(url, body, { "x-shield-span-method": "occlusion" }))
+        .status
+    ).toBe(200);
+    expect(highlight.mock.calls[1]?.[3]).toMatchObject({ method: "segments" });
+    for (const value of ["true", "0", ""]) {
+      expect(
+        (await spanPost(url, body, { "x-shield-spans": value })).status
+      ).toBe(400);
+    }
+    expect(
+      (await post(url, { model: "shield", input: ["x"], spans: true })).status
+    ).toBe(400);
+    expect(classify).toHaveBeenCalledTimes(3);
+  });
+
+  it("lets debug mode choose the method and uses the configured default", async () => {
+    const highlight = vi.fn(
+      async (..._args: unknown[]) => SPANS as typeof SPANS
+    );
+    const url = await serve(
+      { revision: "revision", classify: async () => RESULT, highlight },
+      { spanDebug: true, spanMethod: "occlusion" }
+    );
+    const body = { model: "shield", input: ["text"] };
+    expect((await spanPost(url, body)).status).toBe(200);
+    expect(highlight.mock.calls[0]?.[3]).toMatchObject({ method: "occlusion" });
+    expect(
+      (await spanPost(url, body, { "x-shield-span-method": "segments" })).status
+    ).toBe(200);
+    expect(highlight.mock.calls[1]?.[3]).toMatchObject({ method: "segments" });
+    expect(
+      (await spanPost(url, body, { "x-shield-span-method": "other" })).status
+    ).toBe(400);
+    expect(highlight).toHaveBeenCalledTimes(2);
+  });
+
+  it("finishes every verdict before span work and counts only span time against the budget", async () => {
+    const order: string[] = [];
+    const classify = vi.fn(async (_model: string, input: string) => {
+      order.push(`verdict:${input}`);
+      await delay(60);
+      return RESULT;
+    });
+    const highlight = vi.fn(
+      (
+        _model: string,
+        input: string,
+        _result: unknown,
+        request: { signal: AbortSignal }
+      ) => {
+        order.push(`spans:${input}:${request.signal.aborted}`);
+        return Promise.resolve({ ...SPANS, span_ms: 30 });
+      }
+    );
+    const url = await serve(
+      { revision: "revision", classify, highlight },
+      { spanBudgetMs: 50 }
+    );
+    const response = await spanPost(url, {
+      model: "shield",
+      input: ["a", "b", "c"],
+    });
+    expect(response.status).toBe(200);
+    expect(order).toEqual([
+      "verdict:a",
+      "verdict:b",
+      "verdict:c",
+      "spans:a:false",
+      "spans:b:false",
+      "spans:c:true",
+    ]);
+  });
+
+  it("stops span work before the request deadline instead of failing the request", async () => {
+    const classify = vi.fn(async () => {
+      await delay(300);
+      return { ...RESULT, flagged: true, score: 0.9 };
+    });
+    const highlight = vi.fn(
+      (
+        _model: string,
+        _input: string,
+        _result: unknown,
+        request: { signal: AbortSignal }
+      ) =>
+        new Promise<typeof SPANS>((resolve) => {
+          const stop = (): void =>
+            resolve({ ...SPANS, span_status: "timeout" as "complete" });
+          if (request.signal.aborted) {
+            stop();
+          } else {
+            request.signal.addEventListener("abort", stop, { once: true });
+          }
+        })
+    );
+    const url = await serve(
+      { revision: "revision", classify, highlight },
+      { requestTimeoutMs: 2000, spanBudgetMs: 60_000 }
+    );
+    const started = performance.now();
+    const response = await spanPost(url, {
+      model: "shield",
+      input: ["a", "b", "c"],
+    });
+    expect(response.status).toBe(200);
+    expect(performance.now() - started).toBeLessThan(2000);
+    const body = await response.json();
+    expect(
+      body.results.map((result: { span_status: string }) => result.span_status)
+    ).toEqual(["timeout", "timeout", "timeout"]);
+    expect(
+      body.results.every((result: { flagged: boolean }) => result.flagged)
+    ).toBe(true);
+  });
+
+  it("yields span work to a request waiting for the same lane", async () => {
+    let spanStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      spanStarted = resolve;
+    });
+    const highlight = vi.fn(
+      (
+        _model: string,
+        _input: string,
+        _result: unknown,
+        request: { signal: AbortSignal }
+      ) =>
+        new Promise<typeof SPANS>((resolve) => {
+          spanStarted?.();
+          request.signal.addEventListener(
+            "abort",
+            () => resolve({ ...SPANS, span_status: "timeout" as "complete" }),
+            { once: true }
+          );
+        })
+    );
+    const url = await serve(
+      { revision: "revision", classify: async () => RESULT, highlight },
+      { concurrency: 1, maxQueue: 4, queueTimeoutMs: 2000 }
+    );
+    const highlighted = spanPost(url, { model: "shield", input: ["a"] });
+    await started;
+    const plain = await post(url, { model: "shield", input: ["b"] });
+    expect(plain.status).toBe(200);
+    const body = await (await highlighted).json();
+    expect(body.results[0].span_status).toBe("timeout");
+  });
+
+  it("reports failed spans when span work throws, keeping the verdict", async () => {
+    const url = await serve({
+      revision: "revision",
+      classify: async () => RESULT,
+      highlight: () => Promise.reject(new Error("span bug")),
+    });
+    const response = await spanPost(url, { model: "shield", input: ["a"] });
+    expect(response.status).toBe(200);
+    expect((await response.json()).results[0]).toMatchObject({
+      ...RESULT,
+      spans: [],
+      span_status: "failed",
+    });
   });
 });

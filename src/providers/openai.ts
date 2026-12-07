@@ -1,4 +1,5 @@
 import { type HardenOptions, harden } from "../harden";
+import { isRecord } from "../type-guards";
 import {
   callProvider,
   createShield,
@@ -9,18 +10,14 @@ import {
   whenSettled,
 } from "./guard";
 import { shieldResponsesCreate } from "./openai-responses";
-import {
-  createSlotSanitizer,
-  isRecord,
-  type SlotSanitizer,
-  type TextSlot,
-  withOverrides,
-} from "./shared";
+import { extractOpenAIContentText, withOverrides } from "./shared";
 import {
   chunkString,
-  extractOpenAIContentText,
+  createSlotSanitizer,
   isAsyncIterable,
-} from "./utils";
+  type SlotSanitizer,
+  type TextSlot,
+} from "./streaming";
 
 export interface ShieldOpenAIOptions extends ShieldProviderOptions {}
 

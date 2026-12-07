@@ -1,5 +1,6 @@
 import { ShieldError } from "../errors";
 import { type HardenOptions, harden } from "../harden";
+import { isRecord } from "../type-guards";
 import {
   createShield,
   type InputGuard,
@@ -7,12 +8,13 @@ import {
   type OutputGuard,
   type ShieldProviderOptions,
 } from "./guard";
+import { extractOpenAIContentText } from "./shared";
 import {
   type ChunkedSanitizer,
   type ChunkResult,
   chunkString,
   createChunkedSanitizer,
-} from "./utils";
+} from "./streaming";
 
 export interface ShieldAISdkOptions extends ShieldProviderOptions {}
 
@@ -24,47 +26,23 @@ interface Message {
   role: string;
   content: string | MessagePart[];
 }
-/**
- * AI SDK 6 and later also accept system messages, alone or in an array, as
- * `system`, and AI SDK 7 as `instructions`.
- */
+/** AI SDK 6 and later also accept system messages, alone or in an array. */
 interface SystemMessage {
   role: "system";
   content: string;
 }
-type SystemParam = string | SystemMessage | Array<SystemMessage | MessagePart>;
 interface AISdkParams {
-  system?: SystemParam;
-  /** AI SDK 7's name for `system`, which it deprecates. */
-  instructions?: SystemParam;
+  system?: string | SystemMessage | Array<SystemMessage | MessagePart>;
+  /** AI SDK 7's name for `system`, with the same accepted shapes. */
+  instructions?: string | SystemMessage | Array<SystemMessage | MessagePart>;
   /** AI SDK 5 and later also accept an array of messages here. */
   prompt?: string | Array<MessagePart | Message>;
   messages?: Message[];
   [key: string]: unknown;
 }
 
-function extractMessageText(content: string | MessagePart[]): string {
-  if (typeof content === "string") {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return "";
-  }
-  return content
-    .filter(
-      (p): p is MessagePart & { text: string } =>
-        p.type === "text" && typeof p.text === "string"
-    )
-    .map((p) => p.text)
-    .join(" ");
-}
-
 function isMessage(item: MessagePart | Message): item is Message {
   return "role" in item;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
 
 function hardenSystemMessage(
@@ -77,14 +55,14 @@ function hardenSystemMessage(
 }
 
 /**
- * Hardens `system` in the shape it came in. Each system message is hardened
- * on its own, as the language model middleware does, and an array of text
- * parts becomes a single hardened text part.
+ * Hardens `system` or `instructions` in the shape it came in. Each system
+ * message is hardened on its own, as the language model middleware does,
+ * and an array of text parts becomes a single hardened text part.
  */
 function hardenSystem(
-  system: SystemParam,
+  system: NonNullable<AISdkParams["system"]>,
   options: HardenOptions
-): SystemParam {
+): AISdkParams["system"] {
   if (typeof system === "string") {
     return harden(system, options);
   }
@@ -97,25 +75,8 @@ function hardenSystem(
       isMessage(item) ? hardenSystemMessage(item, options) : item
     );
   }
-  const text = extractMessageText(parts);
+  const text = extractOpenAIContentText(parts);
   return text ? [{ type: "text", text: harden(text, options) }] : system;
-}
-
-/** Hardens `system` and AI SDK 7's `instructions`, whichever are set. */
-function hardenParams<P extends AISdkParams>(
-  params: P,
-  options: HardenOptions | false
-): P {
-  if (options === false) {
-    return { ...params };
-  }
-  return {
-    ...params,
-    ...(params.system && { system: hardenSystem(params.system, options) }),
-    ...(params.instructions && {
-      instructions: hardenSystem(params.instructions, options),
-    }),
-  };
 }
 
 /** Every message, whether in `messages` or in `prompt`. */
@@ -131,12 +92,12 @@ function extractUserInputs(params: AISdkParams): string[] {
   return [
     typeof prompt === "string"
       ? prompt
-      : extractMessageText(
+      : extractOpenAIContentText(
           promptItems.filter((p): p is MessagePart => !isMessage(p))
         ),
     ...paramMessages(params)
       .filter((m) => m.role === "user")
-      .map((m) => extractMessageText(m.content)),
+      .map((m) => extractOpenAIContentText(m.content)),
   ];
 }
 
@@ -222,6 +183,22 @@ function hasAsyncDetection(options: ShieldAISdkOptions): boolean {
   );
 }
 
+function withHardenedSystem<P extends AISdkParams>(
+  params: P,
+  options: HardenOptions | false
+): P {
+  if (options === false || !(params.system || params.instructions)) {
+    return { ...params };
+  }
+  return {
+    ...params,
+    ...(params.system ? { system: hardenSystem(params.system, options) } : {}),
+    ...(params.instructions
+      ? { instructions: hardenSystem(params.instructions, options) }
+      : {}),
+  };
+}
+
 export function shieldMiddleware(options: ShieldAISdkOptions = {}) {
   const shield = createShield(options);
   return {
@@ -233,12 +210,13 @@ export function shieldMiddleware(options: ShieldAISdkOptions = {}) {
         );
       }
       checkParams(params, shield.input);
-      return hardenParams(params, shield.harden);
+
+      return withHardenedSystem(params, shield.harden);
     },
 
     async wrapParamsAsync<P extends AISdkParams>(params: P): Promise<P> {
       await checkParamsAsync(params, shield.input);
-      return hardenParams(params, shield.harden);
+      return withHardenedSystem(params, shield.harden);
     },
 
     /** Redacts prompt leaks and output findings from `text`. */
@@ -305,11 +283,7 @@ interface LanguageModelStreamResult {
   stream: ReadableStream<LanguageModelStreamPart>;
 }
 
-/**
- * Assignable to `LanguageModelMiddleware` from AI SDK 4, 5, 6, and 7. AI SDK
- * 7 accepts middleware of any specification version, and its `v4` call
- * options, results, and stream parts have the shape this middleware reads.
- */
+/** Assignable to `LanguageModelMiddleware` from AI SDK 4, 5, 6, and 7. */
 export interface ShieldLanguageModelMiddleware {
   readonly specificationVersion: "v3";
   transformParams: <P extends LanguageModelCallOptions>(options: {

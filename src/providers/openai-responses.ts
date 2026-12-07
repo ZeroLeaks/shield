@@ -13,7 +13,7 @@ import {
   type ShieldProviderOptions,
   whenSettled,
 } from "./guard";
-import { chunkString, isAsyncIterable } from "./utils";
+import { chunkString, isAsyncIterable } from "./streaming";
 
 interface Part {
   type?: string;

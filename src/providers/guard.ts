@@ -8,7 +8,8 @@ import {
   type DetectOptions,
   type DetectResult,
   detect,
-  detectAsync,
+  inputPieces,
+  mergeDetectResults,
   slowDetection,
 } from "../detect";
 import {
@@ -25,20 +26,21 @@ import {
   mergeRanges,
   type OutputFinding,
   type ScanOutputOptions,
-  type Severity,
   scanOutputText,
 } from "../output";
+import { SEVERITY_RANK } from "../output/util";
 import {
   type SanitizeOptions,
   type SanitizeResult,
   sanitizeWithRedactions,
 } from "../sanitize";
+import { isNonEmptyString } from "../type-guards";
 import {
   type ChunkResult,
   isAsyncIterable,
   STREAM_OVERLAP,
   type WindowScan,
-} from "./utils";
+} from "./streaming";
 
 export interface ShieldProviderOptions {
   /** System prompt for sanitization. When omitted, derived from the request's system prompt. */
@@ -82,37 +84,26 @@ export interface ShieldProviderOptions {
   canary?: string | boolean;
 }
 
-/** How much of a JSON tool result's string values is scanned, and the longest text cached. */
-export const MAX_TOOL_TEXT = 64 * 1024;
+/** The longest text whose detection result is cached. */
+const MAX_CACHED_TEXT = 64 * 1024;
 const CACHE_ENTRIES = 256;
 /** Output scanning holds back more text in chunked mode, for long findings. */
 const OUTPUT_OVERLAP = 512;
 const MAX_OBJECT_DEPTH = 64;
 
-const SEVERITY_RANK: Record<Severity, number> = {
-  low: 0,
-  medium: 1,
-  high: 2,
-  critical: 3,
-};
-
 /**
- * The strings in a JSON value, joined with newlines, up to 64KB. Keys are
- * left out, since the model reads them as structure rather than
- * instructions.
+ * The strings in a JSON value, joined with newlines. Keys are left out,
+ * since the model reads them as structure rather than instructions.
  */
-export function jsonText(value: unknown, limit = MAX_TOOL_TEXT): string {
+export function jsonText(value: unknown): string {
   const parts: string[] = [];
-  let size = 0;
   const stack: unknown[] = [value];
   const seen = new Set<object>();
-  while (stack.length > 0 && size < limit) {
+  while (stack.length > 0) {
     const item = stack.pop();
     if (typeof item === "string") {
       if (item) {
-        const part = item.slice(0, limit - size);
-        parts.push(part);
-        size += part.length + 1;
+        parts.push(item);
       }
       continue;
     }
@@ -208,6 +199,29 @@ function hasAsyncDetector(options: DetectOptions): boolean {
   return Boolean(options.secondaryDetector || options.escalate);
 }
 
+/**
+ * `detect` over all of `text`, past `maxInputLength`, and the verdict of
+ * `secondaryDetector` or `escalate` when one runs (see `slowDetection`).
+ */
+function detectWhole(
+  text: string,
+  options: DetectOptions
+): { result: DetectResult; slow: Promise<DetectResult> | undefined } {
+  const pieces = inputPieces(text, options);
+  const results = pieces.map((piece) => detect(piece, options));
+  const slows = pieces.map((piece, i) =>
+    slowDetection(piece, results[i], options)
+  );
+  const result = mergeDetectResults(results);
+  if (slows.every((slow) => slow === undefined)) {
+    return { result, slow: undefined };
+  }
+  const slow = Promise.all(slows.map((s, i) => s ?? results[i])).then(
+    mergeDetectResults
+  );
+  return { result, slow };
+}
+
 function toolDetectOptions(
   options: ShieldProviderOptions
 ): DetectOptions | null {
@@ -237,7 +251,7 @@ function createInputGuard(options: ShieldProviderOptions): InputGuard {
     source: InjectionSource,
     detectOptions: DetectOptions
   ): string | undefined =>
-    hasAsyncDetector(detectOptions) || text.length > MAX_TOOL_TEXT
+    hasAsyncDetector(detectOptions) || text.length > MAX_CACHED_TEXT
       ? undefined
       : `${source}:${text}`;
 
@@ -263,7 +277,7 @@ function createInputGuard(options: ShieldProviderOptions): InputGuard {
     const key = cacheKey(text, source, detectOptions);
     let result = key === undefined ? undefined : cache.get(key);
     if (!result) {
-      result = detect(text, detectOptions);
+      result = detectWhole(text, detectOptions).result;
       if (key !== undefined) {
         cache.set(key, result);
       }
@@ -279,9 +293,11 @@ function createInputGuard(options: ShieldProviderOptions): InputGuard {
     if (!(detectOptions && text)) {
       return;
     }
-    return hasAsyncDetector(detectOptions)
-      ? await detectAsync(text, detectOptions)
-      : detectSync(text, source, detectOptions);
+    if (!hasAsyncDetector(detectOptions)) {
+      return detectSync(text, source, detectOptions);
+    }
+    const { result, slow } = detectWhole(text, detectOptions);
+    return slow ? await slow : result;
   };
 
   const user = byUser !== null;
@@ -327,8 +343,7 @@ function createInputGuard(options: ShieldProviderOptions): InputGuard {
           report(detectSync(text, source, detectOptions), source);
           return;
         }
-        const result = detect(text, detectOptions);
-        const slow = slowDetection(text, result, detectOptions);
+        const { result, slow } = detectWhole(text, detectOptions);
         if (!slow) {
           report(result, source);
           return;
@@ -559,10 +574,6 @@ export interface OutputGuard {
   report(result: ChunkResult): Verdict;
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
-}
-
 function canaryList(value: ScanOutputOptions["canary"]): string[] {
   if (value === undefined) {
     return [];
@@ -681,7 +692,8 @@ function createOutputGuard(
   const sanitizeOptions =
     options.sanitize === false ? null : options.sanitize || {};
   const outputOptions = outputOptionsFor(options, canaries);
-  const promptRedaction = sanitizeOptions?.redactionText || "[REDACTED]";
+  const promptRedaction =
+    sanitizeOptions?.redactionText || DEFAULT_REDACTION_TEXT;
   const outputRedaction =
     outputOptions?.redactionText ??
     sanitizeOptions?.redactionText ??
@@ -778,7 +790,7 @@ function createOutputGuard(
     }
   };
 
-  const leakOf = (scan: WindowScan): SanitizeResult | undefined =>
+  const leakOf = (scan: SanitizeResult): SanitizeResult | undefined =>
     scan.leaked
       ? {
           leaked: true,
@@ -849,18 +861,7 @@ function createOutputGuard(
         ? Math.min(OUTPUT_OVERLAP, Math.max(STREAM_OVERLAP, chunkSize))
         : STREAM_OVERLAP,
     report: (result) =>
-      notify(
-        result.leaked
-          ? {
-              leaked: true,
-              confidence: result.confidence,
-              fragments: result.fragments,
-              sanitized: result.sanitized,
-            }
-          : undefined,
-        result.findings,
-        result.sanitized
-      ),
+      notify(leakOf(result), result.findings, result.sanitized),
   };
 }
 

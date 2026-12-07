@@ -218,6 +218,44 @@ describe("createModelDetector (transformers.js mocked)", () => {
     expect(release).toHaveBeenCalledTimes(originalBatches.length);
   });
 
+  it("scores many texts with each text's windows, sharing native batches", async () => {
+    // A window's probability depends on its tokens, so a packing mistake changes scores.
+    state.logits = (ids) =>
+      logitsFor(
+        Math.min(0.99, 0.01 + (ids.reduce((a, b) => a + b, 0) % 97) / 100)
+      );
+    const options = { maxTokens: 8, windows: { stride: 4, max: 10 } };
+    const texts = [
+      Array.from({ length: 30 }, (_, i) => `w${i}`).join(" "),
+      "w3 w4",
+      Array.from({ length: 13 }, (_, i) => `w${i * 7}`).join(" "),
+      "hello there",
+    ];
+    const detector = await create(options);
+    const one: number[] = [];
+    for (const text of texts) {
+      one.push(await detector.score(text));
+    }
+    const rows = calls.inputs.length;
+    calls.batchSizes.length = 0;
+    const many = await detector.scoreMany(texts);
+    expect(many).toEqual(one);
+    expect(calls.batchSizes.reduce((a, b) => a + b, 0)).toBe(rows);
+    expect(Math.max(...calls.batchSizes)).toBe(8);
+    expect(calls.batchSizes.length).toBe(Math.ceil(rows / 8));
+  });
+
+  it("keeps CUDA span batches to one unpadded window", async () => {
+    const detector = await create({
+      device: "cuda",
+      maxTokens: 8,
+      windows: { stride: 4, max: 4 },
+    });
+    await detector.scoreMany(["w1 w2 w3 w4 w5 w6 w7 w8 w9", "w1 w2"]);
+    expect(calls.batchSizes.every((size) => size === 1)).toBe(true);
+    expect(calls.batchSizes.length).toBeGreaterThan(2);
+  });
+
   it("releases a granted slot without starting native work when cancelled while waiting", async () => {
     const abort = new AbortController();
     const reason = new Error("request cancelled");

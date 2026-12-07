@@ -2,9 +2,14 @@ import { createModelDetector, type DetailedModelDetector } from "../model";
 import {
   isWorkerCommand,
   type WorkerEvent,
+  type WorkerFailure,
   type WorkerModelOptions,
 } from "./model-worker-protocol";
-import { createTokenCounter, type TokenCounter } from "./tokenizer";
+import {
+  createTokenCounter,
+  type TokenCounter,
+  TokenizerStallError,
+} from "./tokenizer";
 
 interface Request {
   abort: AbortController;
@@ -31,8 +36,8 @@ function send(event: WorkerEvent): void {
   }
 }
 
-function fatal(): void {
-  send({ type: "fatal" });
+function fatal(reason: WorkerFailure): void {
+  send({ type: "fatal", reason });
 }
 
 async function initialize(
@@ -42,10 +47,13 @@ async function initialize(
   counter = await createTokenCounter(
     pythonPath,
     `${options.localPath}/tokenizer.json`,
-    () => {
-      if (!closing) {
-        fatal();
-      }
+    {
+      onRespawn: (reason) => send({ type: "tokenizer", reason }),
+      onUnavailable: (reason) => {
+        if (!closing) {
+          fatal(reason);
+        }
+      },
     }
   );
   detector = createModelDetector({
@@ -81,22 +89,41 @@ async function initialize(
 }
 
 function score(id: number, input: string): void {
+  run(id, async (model, signal) => {
+    const result = await model.scoreDetails(input, signal);
+    send({ type: "result", id, result });
+  });
+}
+
+function scoreMany(id: number, inputs: string[]): void {
+  run(id, async (model, signal) => {
+    const scores = await model.scoreMany(inputs, signal);
+    send({ type: "scores", id, scores });
+  });
+}
+
+function run(
+  id: number,
+  task: (model: DetailedModelDetector, signal: AbortSignal) => Promise<void>
+): void {
   const model = detector;
   if (!(model && counter?.ready()) || closing || requests.has(id)) {
-    fatal();
+    fatal("protocol");
     return;
   }
   const abort = new AbortController();
   scopes.set(abort.signal, id);
   const done = (async () => {
     try {
-      const result = await model.scoreDetails(input, abort.signal);
-      send({ type: "result", id, result });
+      await task(model, abort.signal);
     } catch (error) {
       send({
         type: "error",
         id,
         cancelled: abort.signal.aborted && error === abort.signal.reason,
+        ...(error instanceof TokenizerStallError
+          ? { scope: "request" as const }
+          : {}),
       });
     } finally {
       requests.delete(id);
@@ -130,20 +157,23 @@ async function close(): Promise<void> {
 
 process.on("message", (value: unknown) => {
   if (!isWorkerCommand(value)) {
-    fatal();
+    fatal("protocol");
     return;
   }
   switch (value.type) {
     case "init":
       if (initialized || closing) {
-        fatal();
+        fatal("protocol");
         return;
       }
       initialized = true;
-      initialize(value.options, value.pythonPath).catch(fatal);
+      initialize(value.options, value.pythonPath).catch(() => fatal("startup"));
       break;
     case "score":
       score(value.id, value.input);
+      break;
+    case "scoreMany":
+      scoreMany(value.id, value.inputs);
       break;
     case "cancel":
       requests.get(value.id)?.abort.abort();
@@ -152,7 +182,7 @@ process.on("message", (value: unknown) => {
     case "deny": {
       const batch = batches.get(value.gateId);
       if (!batch) {
-        fatal();
+        fatal("protocol");
         return;
       }
       if (value.type === "grant") {
@@ -163,11 +193,11 @@ process.on("message", (value: unknown) => {
       break;
     }
     case "close":
-      close().catch(fatal);
+      close().catch(() => fatal("protocol"));
       break;
     default:
       break;
   }
 });
-process.once("disconnect", () => close().catch(fatal));
-process.once("SIGTERM", () => close().catch(fatal));
+process.once("disconnect", () => close().catch(() => fatal("protocol")));
+process.once("SIGTERM", () => close().catch(() => fatal("protocol")));

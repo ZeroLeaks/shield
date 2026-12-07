@@ -9,6 +9,7 @@ import { harden } from "../harden";
 import { createCanary } from "../output";
 import { shieldGoogleGenAI } from "../providers/google";
 import { fakeAwsKeyId, fakeGitHubToken } from "./fake-secrets";
+import { pieces, rejection } from "./helpers";
 import { ESCALATED, settlesNow, slowDetector } from "./slow-detector";
 
 const SYSTEM_PROMPT =
@@ -30,14 +31,6 @@ function response(parts: object[], candidate: object = {}) {
   return Object.assign(new GenerateContentResponse(), {
     candidates: [{ index: 0, content: { role: "model", parts }, ...candidate }],
   });
-}
-
-function pieces(text: string, size: number): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < text.length; i += size) {
-    out.push(text.slice(i, i + size));
-  }
-  return out;
 }
 
 /** Text chunks of `text`, then a last chunk with the finish reason and usage. */
@@ -71,15 +64,6 @@ function streamedText(chunks: any[]): string {
     .flatMap((chunk) => chunk.candidates?.[0]?.content?.parts ?? [])
     .map((part: { text?: string }) => part.text ?? "")
     .join("");
-}
-
-async function rejection(promise: Promise<unknown>): Promise<unknown> {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error("expected a rejection");
 }
 
 describe("shieldGoogleGenAI", () => {
@@ -784,43 +768,45 @@ describe("shieldGoogleGenAI with parallel detection", () => {
     expect(callTool).not.toHaveBeenCalled();
   });
 
-  it.each(
-    STREAM_MODES
-  )("yields nothing from a %s stream before the verdict, and starts reading it", async (mode) => {
-    const { slow, mock, models } = client({ streamingSanitize: mode });
-    const chunks = textChunks(REPLY, 4);
-    const { stream, read } = trackedStream(chunks);
-    mock.models.generateContentStream.mockResolvedValue(stream);
+  it.each(STREAM_MODES)(
+    "yields nothing from a %s stream before the verdict, and starts reading it",
+    async (mode) => {
+      const { slow, mock, models } = client({ streamingSanitize: mode });
+      const chunks = textChunks(REPLY, 4);
+      const { stream, read } = trackedStream(chunks);
+      mock.models.generateContentStream.mockResolvedValue(stream);
 
-    const pending = models.generateContentStream({
-      model: "gemini",
-      contents: QUESTION,
-    });
-    expect(await settlesNow(pending)).toBe(false);
-    // With automatic function calling, the SDK sends the request on the
-    // first read. Buffer mode reads the whole stream.
-    expect(read).toHaveBeenCalledTimes(mode === "buffer" ? chunks.length : 1);
-    slow.clean();
+      const pending = models.generateContentStream({
+        model: "gemini",
+        contents: QUESTION,
+      });
+      expect(await settlesNow(pending)).toBe(false);
+      // With automatic function calling, the SDK sends the request on the
+      // first read. Buffer mode reads the whole stream.
+      expect(read).toHaveBeenCalledTimes(mode === "buffer" ? chunks.length : 1);
+      slow.clean();
 
-    expect(streamedText(await readAll(await pending))).toBe(REPLY);
-  });
+      expect(streamedText(await readAll(await pending))).toBe(REPLY);
+    }
+  );
 
-  it.each(
-    STREAM_MODES
-  )("closes a %s stream the verdict blocks", async (mode) => {
-    const { slow, mock, models } = client({ streamingSanitize: mode });
-    const { stream, state } = trackedStream(textChunks(REPLY, 4));
-    mock.models.generateContentStream.mockResolvedValue(stream);
+  it.each(STREAM_MODES)(
+    "closes a %s stream the verdict blocks",
+    async (mode) => {
+      const { slow, mock, models } = client({ streamingSanitize: mode });
+      const { stream, state } = trackedStream(textChunks(REPLY, 4));
+      mock.models.generateContentStream.mockResolvedValue(stream);
 
-    const pending = models.generateContentStream({
-      model: "gemini",
-      contents: QUESTION,
-    });
-    expect(await settlesNow(pending)).toBe(false);
-    slow.flag();
+      const pending = models.generateContentStream({
+        model: "gemini",
+        contents: QUESTION,
+      });
+      expect(await settlesNow(pending)).toBe(false);
+      slow.flag();
 
-    expect(await rejection(pending)).toBeInstanceOf(InjectionDetectedError);
-    await settlesNow(Promise.resolve());
-    expect(state.closed).toBe(true);
-  });
+      expect(await rejection(pending)).toBeInstanceOf(InjectionDetectedError);
+      await settlesNow(Promise.resolve());
+      expect(state.closed).toBe(true);
+    }
+  );
 });

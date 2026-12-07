@@ -359,3 +359,14 @@ export function filterFindings<T extends OutputFinding>(
       f.confidence >= minConfidence
   );
 }
+
+export function asciiTable(chars: string): Uint8Array {
+  const table = new Uint8Array(128);
+  for (let i = 0; i < chars.length; i++) {
+    table[chars.charCodeAt(i)] = 1;
+  }
+  return table;
+}
+
+export const ALNUM_CHARS =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";

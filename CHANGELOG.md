@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.2.0] - 2026-12-07
+
+- Added the `zeroleaks-shield` command with `mcp-proxy`: `npx @zeroleaks/shield mcp-proxy -- <server command>` runs a stdio MCP server behind the checks of `shieldMcpClient`, so an MCP host is protected by changing its config instead of its code. Flagged tools are left out of `tools/list` and calls to them are refused, tool call arguments are checked for credentials and exfiltration links, and tool results, resources, prompts, and the server's `instructions` are checked for injection. A refused tool call is answered with an `isError` tool result that gives the reason. Detection is local, and the command needs no MCP SDK.
+- `mcp-proxy` options: `--policy <file>` loads a JSON tool policy and rejects unknown keys and wrong types before the server starts, `--pins <file>` keeps tool pins across runs, `--log <file>` appends one JSON line per decision without arguments, results, or matched text, and `--on-detection` and `--on-flagged-tools` mirror the SDK options. Only stdio servers are wrapped.
+- Fixed: tool results, MCP call arguments, and text blobs are scanned in full. The wrappers scanned only the first 64KB of structured tool results, call arguments, and base64 text blobs, so an injection or credential placed after 64KB of padding was not detected. Text longer than `maxInputLength` is now scanned in pieces of that size instead of being cut off.
+
 ## [2.1.2] - 2026-10-04
 
 - Corrected the canonical GitHub repository URL's capitalization to match GitHub Actions provenance. npm rejected the 2.1.1 upload because those identities differed; this version includes the inspection tool and release checks below.

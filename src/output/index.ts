@@ -10,8 +10,8 @@ export {
   detectExfiltration,
   EXFILTRATION_KINDS,
   type ExfiltrationOptions,
-  isAllowedHost,
 } from "./exfiltration";
+export { isAllowedHost } from "./hosts";
 export {
   detectInjection,
   INJECTION_KINDS,
@@ -28,10 +28,7 @@ export {
 } from "./pii";
 export {
   DEFAULT_REDACTION_TEXT,
-  type MergedRange,
   mergeRanges,
-  type RedactableFinding,
-  type RedactionText,
   type RedactOptions,
   redactFindings,
   redactionLabel,

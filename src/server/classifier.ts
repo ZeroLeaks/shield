@@ -8,8 +8,20 @@ import {
   SHIELD_MODEL,
   SHIELD_MODEL_LARGE,
 } from "../model";
-import type { ArtifactManifest, ServingPool } from "./artifacts";
+import {
+  type ArtifactManifest,
+  largeArtifact,
+  type ServingPool,
+} from "./artifacts";
+import { isScopedModelError } from "./model-errors";
 import type { WorkerModelOptions } from "./model-worker-protocol";
+import {
+  computeSpans,
+  type SpanMethod,
+  type SpanReport,
+  skippedSpans,
+} from "./spans";
+import type { WorkerStats } from "./supervisor";
 import { createTokenCounter, type TokenCounter } from "./tokenizer";
 
 export const SHIELD_MODELS = [
@@ -32,10 +44,24 @@ export interface Classification {
   coverage: { truncated: boolean; windows: number; max_windows: number };
   attack_spans?: AttackSpan[];
 }
+/** A classification with highlighting, for requests that asked for it. */
+export type HighlightedClassification = Classification & Partial<SpanReport>;
+/** An opt-in request for attack highlighting, bounded by its own signal. */
+export interface HighlightRequest {
+  method: SpanMethod;
+  signal: AbortSignal;
+}
 export interface LocalClassifier {
   revision: string;
   models?: readonly ShieldModel[];
+  /**
+   * False once the classifier cannot serve: closed, or a model worker failed
+   * beyond what its supervisor may restart. A worker being restarted keeps
+   * the classifier ready; requests that need it fail meanwhile.
+   */
   ready?(): boolean;
+  /** Supervised model workers, for metrics. */
+  workers?(): WorkerStats[];
   runtime?: { pool: ServingPool; large_device: "cpu" | "cuda" };
   close?(): void | Promise<void>;
   classify(
@@ -43,11 +69,24 @@ export interface LocalClassifier {
     input: string,
     signal?: AbortSignal
   ): Promise<Classification>;
+  /**
+   * Attack spans for a text `classify` already judged, as `result`. Runs no
+   * model work for an unflagged result, never throws, and never changes the
+   * classifier's health.
+   */
+  highlight?(
+    model: ShieldModel,
+    input: string,
+    result: Classification,
+    request: HighlightRequest
+  ): Promise<SpanReport>;
 }
 export type ServingModel = Pick<
   DetailedModelDetector,
-  "load" | "score" | "scoreDetails" | "dispose"
-> & { ready?(): boolean };
+  "load" | "score" | "scoreDetails" | "scoreMany" | "dispose"
+> & { ready?(): boolean; stats?(): WorkerStats };
+/** Which model a serving worker runs. */
+export type ModelRole = "small" | "base" | "large";
 const RULE_OPTIONS = {
   classifier: false as const,
   excludeCategories: [...MODEL_EXCLUDED_CATEGORIES],
@@ -55,6 +94,9 @@ const RULE_OPTIONS = {
 };
 
 const WHITESPACE = /\s+/u;
+/** Shield Tiered escalates small-model scores in [from, to) to the ensemble. */
+const TIERED_FROM = 0.01;
+const TIERED_TO = 0.97;
 const SENTENCES = /[^.!?\r\n]+[.!?]?/gu;
 
 function minimizeSpan(excerpt: string, category: string): string {
@@ -124,7 +166,8 @@ export async function createLocalClassifier(
     warmup?: boolean;
     createModel?: (
       options: WorkerModelOptions,
-      lane: "direct" | "ensemble"
+      lane: "direct" | "ensemble",
+      role: ModelRole
     ) => ServingModel;
   }
 ): Promise<LocalClassifier> {
@@ -146,11 +189,12 @@ export async function createLocalClassifier(
   };
   const detectorFor = async (
     modelOptions: WorkerModelOptions,
-    lane: "direct" | "ensemble"
+    lane: "direct" | "ensemble",
+    role: ModelRole
   ): Promise<ServingModel> => {
     let detector: ServingModel;
     if (options.createModel) {
-      detector = options.createModel(modelOptions, lane);
+      detector = options.createModel(modelOptions, lane, role);
     } else {
       const counter = await createTokenCounter(
         options.pythonPath,
@@ -183,15 +227,15 @@ export async function createLocalClassifier(
       localPath: manifest.artifacts.s15e.path,
       dtype: "q8",
     };
-    small = await detectorFor(smallOptions, "direct");
+    small = await detectorFor(smallOptions, "direct", "small");
     if (pool === "paid") {
       const baseArtifact = manifest.artifacts.sb1;
-      const largeArtifact = manifest.artifacts["l7a-q4"];
-      if (!(baseArtifact && largeArtifact)) {
+      if (!(baseArtifact && manifest.artifacts[manifest.large])) {
         throw new Error(
           "Paid serving requires the approved Base and Large artifacts"
         );
       }
+      const { artifact: largeFiles, spec: largeSpec } = largeArtifact(manifest);
       const baseOptions: WorkerModelOptions = {
         ...common,
         model: "zeroleaks/shield-base",
@@ -200,22 +244,23 @@ export async function createLocalClassifier(
         maxTokens: 256,
         windows: { stride: 192, max: 32 },
       };
-      base = await detectorFor(baseOptions, "direct");
+      base = await detectorFor(baseOptions, "direct", "base");
       ensembleSmall = options.createModel
-        ? await detectorFor(smallOptions, "ensemble")
+        ? await detectorFor(smallOptions, "ensemble", "small")
         : small;
       ensembleBase = options.createModel
-        ? await detectorFor(baseOptions, "ensemble")
+        ? await detectorFor(baseOptions, "ensemble", "base")
         : base;
       large = await detectorFor(
         {
           ...common,
           device: largeDevice,
           model: SHIELD_MODEL_LARGE,
-          localPath: largeArtifact.path,
-          dtype: "q4",
+          localPath: largeFiles.path,
+          dtype: largeSpec.dtype,
         },
-        "ensemble"
+        "ensemble",
+        "large"
       );
     }
     if (options.warmup) {
@@ -271,12 +316,63 @@ export async function createLocalClassifier(
     ).scoreDetails(input, signal);
     if (
       model === "shield-tiered" &&
-      detail.score >= 0.01 &&
-      detail.score < 0.97
+      detail.score >= TIERED_FROM &&
+      detail.score < TIERED_TO
     ) {
       return ensemble(input, signal);
     }
     return detail;
+  };
+
+  // Span scoring mirrors ensemble() and scoreFor() for many texts at once.
+  const ensembleMany = async (
+    texts: string[],
+    signal: AbortSignal
+  ): Promise<number[]> => {
+    if (!(large && ensembleBase)) {
+      throw new Error("Model is not available in this serving pool");
+    }
+    const llm = await large.scoreMany(texts, signal);
+    const encoder = await ensembleBase.scoreMany(texts, signal);
+    return llm.map((score, i) => 0.6 * score + 0.4 * encoder[i]);
+  };
+
+  const scoreManyFor = async (
+    model: ShieldModel,
+    texts: string[],
+    signal: AbortSignal
+  ): Promise<number[]> => {
+    if (model === "shield-base") {
+      if (!base) {
+        throw new Error("Model is not available in this serving pool");
+      }
+      return base.scoreMany(texts, signal);
+    }
+    if (model === "shield-large") {
+      return ensembleMany(texts, signal);
+    }
+    const first = await (model === "shield-tiered" && ensembleSmall
+      ? ensembleSmall
+      : small
+    ).scoreMany(texts, signal);
+    if (model !== "shield-tiered") {
+      return first;
+    }
+    const unsure = first.flatMap((score, i) =>
+      score >= TIERED_FROM && score < TIERED_TO ? [i] : []
+    );
+    if (unsure.length === 0) {
+      return first;
+    }
+    const escalated = await ensembleMany(
+      unsure.map((i) => texts[i]),
+      signal
+    );
+    const scores = [...first];
+    for (const [k, i] of unsure.entries()) {
+      scores[i] = escalated[k];
+    }
+    return scores;
   };
 
   return {
@@ -289,6 +385,10 @@ export async function createLocalClassifier(
       tokens.every((counter) => counter.ready()) &&
       detectors.every((detector) => detector.ready?.() ?? true),
     close,
+    workers: () =>
+      detectors.flatMap((detector) =>
+        detector.stats ? [detector.stats()] : []
+      ),
     async classify(model, input, signal) {
       if (!healthy || closed || (pool === "free" && model !== "shield")) {
         throw new Error("Model is not available in this serving pool");
@@ -315,11 +415,40 @@ export async function createLocalClassifier(
           ...(spans.length > 0 ? { attack_spans: spans } : {}),
         };
       } catch (error) {
-        if (!(signal?.aborted && error === signal.reason)) {
+        // A supervised worker's failure, or one request's, is its
+        // supervisor's to handle; anything else breaks the classifier.
+        if (
+          !(
+            (signal?.aborted && error === signal.reason) ||
+            isScopedModelError(error)
+          )
+        ) {
           healthy = false;
         }
         throw error;
       }
+    },
+    async highlight(model, input, result, request) {
+      if (!result.flagged) {
+        return skippedSpans(request.method);
+      }
+      const available =
+        healthy && !closed && (pool === "paid" || model === "shield");
+      return await computeSpans({
+        text: input,
+        method: request.method,
+        modelScore: result.score,
+        // The same rules, options, and input as the verdict, so the same matches.
+        rules: () =>
+          detect(input, { ...RULE_OPTIONS, maxInputLength: input.length }),
+        windows: result.coverage.windows,
+        ruleOptions: RULE_OPTIONS,
+        score: (texts, signal) =>
+          available
+            ? scoreManyFor(model, texts, signal)
+            : Promise.reject(new Error("Model is not available")),
+        signal: request.signal,
+      });
     },
   };
 }

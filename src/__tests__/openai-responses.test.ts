@@ -8,6 +8,7 @@ import {
 import { harden } from "../harden";
 import { shieldOpenAI } from "../providers/openai";
 import { fakeAwsKeyId, fakeGitHubToken } from "./fake-secrets";
+import { pieces, rejection } from "./helpers";
 import {
   abortableStream,
   ESCALATED,
@@ -29,14 +30,6 @@ function createMockClient() {
   };
 }
 
-function pieces(text: string, size: number): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < text.length; i += size) {
-    out.push(text.slice(i, i + size));
-  }
-  return out;
-}
-
 async function* sdkStream<T>(events: T[]): AsyncGenerator<T> {
   yield* events;
 }
@@ -47,15 +40,6 @@ async function readAll(stream: unknown): Promise<any[]> {
     items.push(item);
   }
   return items;
-}
-
-async function rejection(promise: Promise<unknown>): Promise<unknown> {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error("expected a rejection");
 }
 
 function messageItem(id: string, text: string) {
@@ -701,40 +685,42 @@ describe("shieldOpenAI responses.create with parallel detection", () => {
     expect(onInjectionDetected).toHaveBeenCalledWith(ESCALATED, "user");
   });
 
-  it.each(
-    STREAM_MODES
-  )("releases no event of a %s stream, tool calls included, before the verdict", async (mode) => {
-    const { slow, mock, create } = client({ streamingSanitize: mode });
-    const events = functionCallEvents('{"city":"Paris"}');
-    const stream = abortableStream(events);
-    mock.responses.create.mockResolvedValue(stream);
+  it.each(STREAM_MODES)(
+    "releases no event of a %s stream, tool calls included, before the verdict",
+    async (mode) => {
+      const { slow, mock, create } = client({ streamingSanitize: mode });
+      const events = functionCallEvents('{"city":"Paris"}');
+      const stream = abortableStream(events);
+      mock.responses.create.mockResolvedValue(stream);
 
-    const pending = create({ model: "test", input: QUESTION, stream: true });
-    expect(await settlesNow(pending)).toBe(false);
-    expect(stream.read).not.toHaveBeenCalled();
-    slow.clean();
-    const out = await readAll(await pending);
+      const pending = create({ model: "test", input: QUESTION, stream: true });
+      expect(await settlesNow(pending)).toBe(false);
+      expect(stream.read).not.toHaveBeenCalled();
+      slow.clean();
+      const out = await readAll(await pending);
 
-    expect(out.map((e) => e.type)).toEqual(events.map((e) => e.type));
-    expect(
-      out.find((e) => e.type === "response.function_call_arguments.done")
-        .arguments
-    ).toBe('{"city":"Paris"}');
-  });
+      expect(out.map((e) => e.type)).toEqual(events.map((e) => e.type));
+      expect(
+        out.find((e) => e.type === "response.function_call_arguments.done")
+          .arguments
+      ).toBe('{"city":"Paris"}');
+    }
+  );
 
-  it.each(
-    STREAM_MODES
-  )("drops a %s stream the verdict blocks", async (mode) => {
-    const { slow, mock, create } = client({ streamingSanitize: mode });
-    const stream = abortableStream(functionCallEvents('{"city":"Paris"}'));
-    mock.responses.create.mockResolvedValue(stream);
+  it.each(STREAM_MODES)(
+    "drops a %s stream the verdict blocks",
+    async (mode) => {
+      const { slow, mock, create } = client({ streamingSanitize: mode });
+      const stream = abortableStream(functionCallEvents('{"city":"Paris"}'));
+      mock.responses.create.mockResolvedValue(stream);
 
-    const pending = create({ model: "test", input: QUESTION, stream: true });
-    expect(await settlesNow(pending)).toBe(false);
-    slow.flag();
+      const pending = create({ model: "test", input: QUESTION, stream: true });
+      expect(await settlesNow(pending)).toBe(false);
+      slow.flag();
 
-    expect(await rejection(pending)).toBeInstanceOf(InjectionDetectedError);
-    expect(stream.controller.abort).toHaveBeenCalled();
-    expect(stream.read).not.toHaveBeenCalled();
-  });
+      expect(await rejection(pending)).toBeInstanceOf(InjectionDetectedError);
+      expect(stream.controller.abort).toHaveBeenCalled();
+      expect(stream.read).not.toHaveBeenCalled();
+    }
+  );
 });

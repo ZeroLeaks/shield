@@ -8,13 +8,14 @@ import {
   type ShieldProviderOptions,
   whenSettled,
 } from "./guard";
+import { withOverrides } from "./shared";
 import {
+  chunkString,
   createSlotSanitizer,
+  isAsyncIterable,
   type SlotSanitizer,
   type TextSlot,
-  withOverrides,
-} from "./shared";
-import { chunkString, isAsyncIterable } from "./utils";
+} from "./streaming";
 
 export interface ShieldAnthropicOptions extends ShieldProviderOptions {}
 

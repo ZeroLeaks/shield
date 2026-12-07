@@ -5,6 +5,7 @@ import {
   slowDetection,
 } from "./detect";
 import { ShieldError } from "./errors";
+import { asRecord, hasOwn as hasPin } from "./type-guards";
 
 /**
  * A tool definition in any of the common shapes: MCP (`inputSchema`),
@@ -84,12 +85,6 @@ const NAMED_KEYS = new Set([
   "definitions",
 ]);
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
 /** The part of a definition that holds name, description, and schema. */
 export function unwrap(tool: ToolDefinition): Record<string, unknown> {
   return asRecord(tool.function) ?? tool;
@@ -134,10 +129,6 @@ function fingerprint(def: Record<string, unknown>): string {
       title: def.title ?? null,
     })
   );
-}
-
-function hasPin(pins: ToolPins, name: string): boolean {
-  return Object.getOwnPropertyDescriptor(pins, name) !== undefined;
 }
 
 /**

@@ -5,7 +5,7 @@
  * with a tool policy, each tool call is checked against it first.
  */
 
-import type { DetectResult } from "../detect";
+import { type DetectResult, RISK_ORDER } from "../detect";
 import {
   InjectionDetectedError,
   OutputBlockedError,
@@ -22,8 +22,9 @@ import {
   type ToolPins,
   type ToolScanResult,
 } from "../tools";
+import { isNonEmptyString, isRecord } from "../type-guards";
 import { createShield, jsonText, type ShieldProviderOptions } from "./guard";
-import { decodeTextBlob, isRecord, withOverrides } from "./shared";
+import { joined, list, resourceText, withOverrides } from "./shared";
 
 export interface ShieldMcpOptions
   extends Pick<
@@ -81,38 +82,16 @@ export interface ShieldMcpOptions
   policy?: ToolPolicy;
 }
 
-/** Text of tool call arguments for the output detectors, up to 64KB. */
+/** Text of tool call arguments for the output detectors. */
 function argumentText(args: unknown): string {
   if (typeof args === "string") {
-    return args.slice(0, 65_536);
+    return args;
   }
   try {
-    return (JSON.stringify(args) ?? "").slice(0, 65_536);
+    return JSON.stringify(args) ?? "";
   } catch {
     return "";
   }
-}
-
-const RISKS: DetectResult["risk"][] = [
-  "none",
-  "low",
-  "medium",
-  "high",
-  "critical",
-];
-
-function isString(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
-}
-
-/** Text of a resource's contents: its text, or a text blob decoded. */
-function resourceText(resource: unknown): string {
-  if (!isRecord(resource)) {
-    return "";
-  }
-  return typeof resource.text === "string"
-    ? resource.text
-    : decodeTextBlob(resource.blob, resource.mimeType);
 }
 
 /** Text a model reads from a content block: text, an embedded resource, or a resource link's title and description. */
@@ -126,17 +105,13 @@ function blockText(block: unknown): string {
     case "resource":
       return resourceText(block.resource);
     case "resource_link":
-      return [block.title, block.description].filter(isString).join("\n");
+      return [block.title, block.description]
+        .filter(isNonEmptyString)
+        .join("\n");
     default:
       return "";
   }
 }
-
-function joined(texts: string[]): string {
-  return texts.filter(Boolean).join("\n");
-}
-
-const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
 /**
  * Text of a tool call result: its content blocks, the strings in its
@@ -189,7 +164,7 @@ function flaggedToolsError(flagged: ToolScanResult[]): InjectionDetectedError {
   const categories = new Set<string>();
   for (const scan of flagged) {
     if (scan.result.detected) {
-      risk = Math.max(risk, RISKS.indexOf(scan.result.risk));
+      risk = Math.max(risk, RISK_ORDER.indexOf(scan.result.risk));
     }
     for (const match of scan.result.matches) {
       categories.add(match.category);
@@ -198,7 +173,7 @@ function flaggedToolsError(flagged: ToolScanResult[]): InjectionDetectedError {
       categories.add(issue);
     }
   }
-  return new InjectionDetectedError(RISKS[risk], [...categories], "tool");
+  return new InjectionDetectedError(RISK_ORDER[risk], [...categories], "tool");
 }
 
 function toolScanOptions(options: ShieldMcpOptions): ScanToolsOptions | null {

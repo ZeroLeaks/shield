@@ -10,6 +10,7 @@ const hash = "a".repeat(64);
 const manifest: ArtifactManifest = {
   version: 1,
   revision: "reference",
+  large: "l7a-q4",
   artifacts: {
     s15e: { path: "/models/s15e", files: {} },
     "l7a-q4": { path: "/models/l7a", files: { "onnx/model_q4.onnx": hash } },
@@ -18,7 +19,9 @@ const manifest: ArtifactManifest = {
 const report = {
   passed: true,
   onnxruntime_version: "1.21.0",
+  large_artifact: "l7a-q4",
   model_sha256: hash,
+  model_files: { "onnx/model_q4.onnx": hash },
   cuda_window_batch: 1,
   tf32_disabled: true,
   placement_policy: "cuda-arithmetic-cpu-reviewed-layout-v2",
@@ -44,6 +47,7 @@ const report = {
     passed: true,
     onnxruntime_version: "1.21.0",
     model_sha256: hash,
+    model_files: { "onnx/model_q4.onnx": hash },
     cuda_window_batch: 1,
     cpu_layout_nodes: [],
     comparisons: Array.from({ length: 6 }, () => ({
@@ -132,6 +136,10 @@ describe("CUDA startup evidence", () => {
         },
       ],
     },
+    { large_artifact: "l7a-fp32" },
+    { model_files: {} },
+    { model_files: { "onnx/model_q4.onnx": "b".repeat(64) } },
+    { node_validation: { ...report.node_validation, model_files: undefined } },
   ])("rejects incompatible or incomplete evidence %j", async (override) => {
     await expect(
       assertCudaValidation(await fixture({ ...report, ...override }), manifest)
@@ -143,5 +151,87 @@ describe("CUDA startup evidence", () => {
     await expect(
       assertCudaValidation("https://example.invalid/report", manifest)
     ).rejects.toThrow();
+  });
+
+  describe("fp32 Large artifact", () => {
+    const data = "c".repeat(64);
+    const fp32Manifest: ArtifactManifest = {
+      ...manifest,
+      large: "l7a-fp32",
+      artifacts: {
+        s15e: manifest.artifacts.s15e,
+        "l7a-q4": manifest.artifacts["l7a-q4"],
+        "l7a-fp32": {
+          path: "/models/l7a-fp32",
+          files: { "onnx/model.onnx": hash, "onnx/model.onnx_data": data },
+        },
+      },
+    };
+    const files = { "onnx/model.onnx": hash, "onnx/model.onnx_data": data };
+    const placement = [
+      {
+        provider: "CUDAExecutionProvider",
+        operator: "MatMul",
+        executions: 254,
+      },
+      { provider: "CUDAExecutionProvider", operator: "Gather", executions: 6 },
+    ];
+    const fp32Report = {
+      ...report,
+      large_artifact: "l7a-fp32",
+      placement_policy: "cuda-arithmetic-cpu-reviewed-layout-fp32-v1",
+      model_files: files,
+      operator_placement: placement,
+      node_validation: {
+        ...report.node_validation,
+        model_files: files,
+        operator_placement: placement,
+      },
+    };
+
+    it("accepts fp32 matrix compute on CUDA for the pinned graph and weights", async () => {
+      await expect(
+        assertCudaValidation(await fixture(fp32Report), fp32Manifest)
+      ).resolves.toBeUndefined();
+    });
+
+    it.each([
+      { model_files: { "onnx/model.onnx": hash } },
+      {
+        model_files: {
+          "onnx/model.onnx": hash,
+          "onnx/model.onnx_data": "d".repeat(64),
+        },
+      },
+      { large_artifact: "l7a-q4" },
+      { placement_policy: "cuda-arithmetic-cpu-reviewed-layout-v2" },
+      { operator_placement: report.operator_placement },
+      {
+        operator_placement: [
+          ...placement,
+          {
+            provider: "CPUExecutionProvider",
+            operator: "MatMul",
+            executions: 1,
+          },
+        ],
+      },
+    ])(
+      "rejects evidence for other weights or CPU matrix work %j",
+      async (override) => {
+        await expect(
+          assertCudaValidation(
+            await fixture({ ...fp32Report, ...override }),
+            fp32Manifest
+          )
+        ).rejects.toThrow();
+      }
+    );
+
+    it("rejects Shield 1's Q4 evidence when fp32 is selected", async () => {
+      await expect(
+        assertCudaValidation(await fixture(report), fp32Manifest)
+      ).rejects.toThrow();
+    });
   });
 });

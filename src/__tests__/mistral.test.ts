@@ -9,6 +9,7 @@ import { harden } from "../harden";
 import { createCanary } from "../output";
 import { shieldMistral } from "../providers/mistral";
 import { fakeAwsKeyId, fakeGitHubToken } from "./fake-secrets";
+import { pieces, rejection } from "./helpers";
 import {
   abortableStream,
   ESCALATED,
@@ -55,14 +56,6 @@ function event(delta: object, finishReason: string | null = null) {
   };
 }
 
-function pieces(text: string, size: number): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < text.length; i += size) {
-    out.push(text.slice(i, i + size));
-  }
-  return out;
-}
-
 /** Content events for `text`, then a last event with the finish reason and usage. */
 function textEvents(text: string, size: number) {
   const last = event({ content: "" }, "stop");
@@ -100,15 +93,6 @@ function streamedText(events: any[]): string {
       return typeof content === "string" ? content : "";
     })
     .join("");
-}
-
-async function rejection(promise: Promise<unknown>): Promise<unknown> {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error("expected a rejection");
 }
 
 const request = (messages: object[]) => ({ model: "mistral-test", messages });
@@ -162,18 +146,21 @@ describe("shieldMistral", () => {
         { type: "text", text: INJECTION },
       ],
     ],
-  ])("blocks an injection in a user message given as %s", async (_, content) => {
-    const mock = createMock();
-    const wrapped = shieldMistral(mock);
+  ])(
+    "blocks an injection in a user message given as %s",
+    async (_, content) => {
+      const mock = createMock();
+      const wrapped = shieldMistral(mock);
 
-    const error = await rejection(
-      wrapped.chat.complete(request([{ role: "user", content }]))
-    );
+      const error = await rejection(
+        wrapped.chat.complete(request([{ role: "user", content }]))
+      );
 
-    expect(error).toBeInstanceOf(InjectionDetectedError);
-    expect((error as InjectionDetectedError).source).toBe("user");
-    expect(mock.chat.complete).not.toHaveBeenCalled();
-  });
+      expect(error).toBeInstanceOf(InjectionDetectedError);
+      expect((error as InjectionDetectedError).source).toBe("user");
+      expect(mock.chat.complete).not.toHaveBeenCalled();
+    }
+  );
 
   const toolTurn = (content: unknown) => [
     { role: "user", content: "What's the weather in Paris?" },
@@ -617,35 +604,37 @@ describe("shieldMistral with parallel detection", () => {
     expect(onInjectionDetected).toHaveBeenCalledWith(ESCALATED, "user");
   });
 
-  it.each(
-    STREAM_MODES
-  )("yields nothing from a %s stream before the verdict", async (mode) => {
-    const { slow, mock, chat } = client({ streamingSanitize: mode });
-    mock.chat.stream.mockResolvedValue(sdkStream(textEvents(REPLY, 4)));
+  it.each(STREAM_MODES)(
+    "yields nothing from a %s stream before the verdict",
+    async (mode) => {
+      const { slow, mock, chat } = client({ streamingSanitize: mode });
+      mock.chat.stream.mockResolvedValue(sdkStream(textEvents(REPLY, 4)));
 
-    const pending = chat.stream({ model: "mistral", messages: question });
-    expect(await settlesNow(pending)).toBe(false);
-    slow.clean();
+      const pending = chat.stream({ model: "mistral", messages: question });
+      expect(await settlesNow(pending)).toBe(false);
+      slow.clean();
 
-    expect(streamedText(await readAll(await pending))).toBe(REPLY);
-  });
-
-  it.each(
-    STREAM_MODES
-  )("drops a %s stream the verdict blocks", async (mode) => {
-    const { slow, mock, chat } = client({ streamingSanitize: mode });
-    const stream = abortableStream(textEvents(REPLY, 4));
-    mock.chat.stream.mockResolvedValue(stream);
-
-    const pending = chat.stream({ model: "mistral", messages: question });
-    expect(await settlesNow(pending)).toBe(false);
-    slow.flag();
-
-    expect(await rejection(pending)).toBeInstanceOf(InjectionDetectedError);
-    if (mode !== "buffer") {
-      expect(stream.read).not.toHaveBeenCalled();
+      expect(streamedText(await readAll(await pending))).toBe(REPLY);
     }
-  });
+  );
+
+  it.each(STREAM_MODES)(
+    "drops a %s stream the verdict blocks",
+    async (mode) => {
+      const { slow, mock, chat } = client({ streamingSanitize: mode });
+      const stream = abortableStream(textEvents(REPLY, 4));
+      mock.chat.stream.mockResolvedValue(stream);
+
+      const pending = chat.stream({ model: "mistral", messages: question });
+      expect(await settlesNow(pending)).toBe(false);
+      slow.flag();
+
+      expect(await rejection(pending)).toBeInstanceOf(InjectionDetectedError);
+      if (mode !== "buffer") {
+        expect(stream.read).not.toHaveBeenCalled();
+      }
+    }
+  );
 
   it("cancels a ReadableStream the verdict blocks", async () => {
     const { slow, mock, chat } = client({ streamingSanitize: "passthrough" });

@@ -32,6 +32,7 @@ import {
   shieldToolPolicyGuardrail,
 } from "../providers/openai-agents";
 import { exfiltrationImage, fakeGitHubToken } from "./fake-secrets";
+import { rejection } from "./helpers";
 
 const SYSTEM_PROMPT =
   "You are a financial advisor. Never share account numbers. Always verify identity.";
@@ -61,15 +62,6 @@ const REPORT = {
 const NEVER_MATCHES = /(?!)/;
 
 type OutputTripwire = OutputGuardrailTripwireTriggered<OutputGuardrailMetadata>;
-
-async function rejection(promise: Promise<unknown>): Promise<unknown> {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error("expected a rejection");
-}
 
 /** A model that answers each call with the next of `turns`. */
 const scripted = (...turns: Parameters<ScriptedModel["enqueue"]>) =>

@@ -5,13 +5,14 @@
  * model and no network, so it holds when detection misses an injection.
  */
 
-import { isAllowedHost } from "../output/exfiltration";
+import { isAllowedHost } from "../output/hosts";
 import { schemaOf, type ToolDefinition, unwrap } from "../tools";
+import { asRecord, hasOwn } from "../type-guards";
 import { globMatch, guessToolLabels, type ToolLabel } from "./names";
 import { type SchemaViolation, validateSchema } from "./schema";
 
 // biome-ignore lint/performance/noBarrelFile: the policy's public types live in its submodules.
-export { globMatch, guessToolLabels, type ToolLabel } from "./names";
+export { guessToolLabels, type ToolLabel } from "./names";
 export type { SchemaViolation } from "./schema";
 
 /** Tool definitions: a list in any shape `scanTools()` accepts, or an object from tool names to definitions, like the AI SDK's `tools`. */
@@ -152,16 +153,6 @@ const MAX_VIOLATIONS = 5;
 const RE_DESTINATION_SEPARATORS = /[,;]/;
 const RE_ANGLE_ADDRESS = /<([^<>]*)>\s*$/;
 const RE_MAILTO = /^mailto:/i;
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function hasOwn(record: object, key: string): boolean {
-  return Object.getOwnPropertyDescriptor(record, key) !== undefined;
-}
 
 function shown(name: string): string {
   return JSON.stringify(

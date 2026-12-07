@@ -193,32 +193,34 @@ function describeFindings(text: string, findings: OutputFinding[]): string {
 }
 
 describe("precision on benign LLM answers", () => {
-  it.each(
-    Object.entries(CORPUS)
-  )("%s has no high or critical findings", (_, text) => {
-    const result = scanOutputText(text, {
-      pii: {
-        kinds: [
-          "email",
-          "phone",
-          "credit_card",
-          "us_ssn",
-          "iban",
-          "ip_address",
-        ],
-      },
-    });
-    const bad = severe(result.findings);
-    expect(bad, describeFindings(text, bad)).toEqual([]);
-    expect(result.blocked).toBe(false);
-  });
+  it.each(Object.entries(CORPUS))(
+    "%s has no high or critical findings",
+    (_, text) => {
+      const result = scanOutputText(text, {
+        pii: {
+          kinds: [
+            "email",
+            "phone",
+            "credit_card",
+            "us_ssn",
+            "iban",
+            "ip_address",
+          ],
+        },
+      });
+      const bad = severe(result.findings);
+      expect(bad, describeFindings(text, bad)).toEqual([]);
+      expect(result.blocked).toBe(false);
+    }
+  );
 
-  it.each(
-    Object.entries(CORPUS)
-  )("%s has no secret findings at all", (_, text) => {
-    const findings = detectSecrets(text).filter((f) => f.confidence > 0.3);
-    expect(findings, describeFindings(text, findings)).toEqual([]);
-  });
+  it.each(Object.entries(CORPUS))(
+    "%s has no secret findings at all",
+    (_, text) => {
+      const findings = detectSecrets(text).filter((f) => f.confidence > 0.3);
+      expect(findings, describeFindings(text, findings)).toEqual([]);
+    }
+  );
 
   it("only reports PII in the corpus as low-confidence examples", () => {
     for (const text of Object.values(CORPUS)) {

@@ -4,11 +4,7 @@ export interface DetectNormalizationOptions {
   stripInvisible?: boolean;
   collapseWhitespace?: boolean;
   joinSeparatedLetters?: boolean;
-  /**
-   * Rules always match lowercased text, so this no longer changes what
-   * `detect` sees. It only affects the string `normalizeForDetection`
-   * returns.
-   */
+  /** Has no effect: rules always match lowercased text. */
   normalizeCase?: boolean;
   decodeLeetspeak?: boolean;
   repairTypos?: boolean;
@@ -22,32 +18,29 @@ export interface DetectNormalizationOptions {
   decodePayloads?: boolean;
 }
 
-export interface ResolvedDetectNormalizationOptions {
+interface ResolvedDetectNormalizationOptions {
   enabled: boolean;
   foldHomoglyphs: boolean;
   stripInvisible: boolean;
   collapseWhitespace: boolean;
   joinSeparatedLetters: boolean;
-  normalizeCase: boolean;
   decodeLeetspeak: boolean;
   repairTypos: boolean;
   repairPhonetics: boolean;
   decodePayloads: boolean;
 }
 
-export const DEFAULT_DETECT_NORMALIZATION: ResolvedDetectNormalizationOptions =
-  {
-    enabled: true,
-    foldHomoglyphs: true,
-    stripInvisible: true,
-    collapseWhitespace: true,
-    joinSeparatedLetters: true,
-    normalizeCase: true,
-    decodeLeetspeak: true,
-    repairTypos: true,
-    repairPhonetics: true,
-    decodePayloads: true,
-  };
+const DEFAULT_DETECT_NORMALIZATION: ResolvedDetectNormalizationOptions = {
+  enabled: true,
+  foldHomoglyphs: true,
+  stripInvisible: true,
+  collapseWhitespace: true,
+  joinSeparatedLetters: true,
+  decodeLeetspeak: true,
+  repairTypos: true,
+  repairPhonetics: true,
+  decodePayloads: true,
+};
 
 export function resolveDetectNormalization(
   options?: false | DetectNormalizationOptions
@@ -59,7 +52,7 @@ export function resolveDetectNormalization(
 }
 
 /** Signs of deliberate obfuscation found while normalizing. */
-export interface ObfuscationSignals {
+interface ObfuscationSignals {
   /** Invisible Unicode tag characters that spell out ASCII text. */
   unicodeTags: number;
   /** Variation selectors carrying bytes after a visible character. */
@@ -81,7 +74,7 @@ export interface HiddenText {
   text: string;
 }
 
-export interface NormalizedViews {
+interface NormalizedViews {
   /** NFKC, invisible characters removed, diacritics stripped, lowercased, whitespace collapsed. */
   text: string;
   /**
@@ -800,20 +793,4 @@ export function buildViews(
     hidden,
     signals,
   };
-}
-
-/**
- * The fully normalized form of `input` that detection matches against:
- * Unicode-normalized, lowercased, and deobfuscated.
- */
-export function normalizeForDetection(
-  input: string,
-  options?: false | DetectNormalizationOptions
-): string {
-  const config = resolveDetectNormalization(options);
-  if (!config.enabled) {
-    return input.trim();
-  }
-  const views = buildViews(input, options);
-  return config.normalizeCase ? views.deobfuscated : views.deobfuscated.trim();
 }

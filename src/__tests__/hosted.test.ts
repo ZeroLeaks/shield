@@ -83,30 +83,31 @@ describe("hosted detection", () => {
     });
   });
 
-  it.each(
-    SHIELD_MODELS
-  )("preserves %s model scores and the one binary category", async (model) => {
-    const data = moderation(model, true, 0.5);
-    data.results[0].shield.model_score = 0.17;
-    data.results[0].shield.rules = true;
-    const result = await detect(ATTACK, {
-      apiKey: API_KEY,
-      model,
-      fetch: vi.fn<typeof fetch>().mockResolvedValue(Response.json(data)),
-    });
-    expect(result).toMatchObject({
-      detected: true,
-      flagged: true,
-      score: 0.5,
-      model,
-      categories: { prompt_injection: true },
-      category_scores: { prompt_injection: 0.5 },
-      shield: { model_score: 0.17, rules: true },
-    });
-    expect(result.matches).toEqual([
-      { category: "prompt_injection", pattern: model, confidence: 0.5 },
-    ]);
-  });
+  it.each(SHIELD_MODELS)(
+    "preserves %s model scores and the one binary category",
+    async (model) => {
+      const data = moderation(model, true, 0.5);
+      data.results[0].shield.model_score = 0.17;
+      data.results[0].shield.rules = true;
+      const result = await detect(ATTACK, {
+        apiKey: API_KEY,
+        model,
+        fetch: vi.fn<typeof fetch>().mockResolvedValue(Response.json(data)),
+      });
+      expect(result).toMatchObject({
+        detected: true,
+        flagged: true,
+        score: 0.5,
+        model,
+        categories: { prompt_injection: true },
+        category_scores: { prompt_injection: 0.5 },
+        shield: { model_score: 0.17, rules: true },
+      });
+      expect(result.matches).toEqual([
+        { category: "prompt_injection", pattern: model, confidence: 0.5 },
+      ]);
+    }
+  );
 
   it("rejects a missing default-service key before sending input", async () => {
     vi.stubEnv("ZEROLEAKS_API_KEY", undefined);
@@ -126,20 +127,20 @@ describe("hosted detection", () => {
       endpoint: "https://detector.example.invalid/check",
       expected: "https://detector.example.invalid/check",
     },
-  ])("supports a self-hosted endpoint without forwarding the production key", async ({
-    expected,
-    ...options
-  }) => {
-    vi.stubEnv("ZEROLEAKS_API_KEY", "zl_live_do_not_forward");
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(Response.json(moderation()));
-    await detect(TEXT, { ...options, fetch: fetcher });
-    expect(fetcher.mock.calls[0][0]).toBe(expected);
-    expect(fetcher.mock.calls[0][1]?.headers).toEqual({
-      "Content-Type": "application/json",
-    });
-  });
+  ])(
+    "supports a self-hosted endpoint without forwarding the production key",
+    async ({ expected, ...options }) => {
+      vi.stubEnv("ZEROLEAKS_API_KEY", "zl_live_do_not_forward");
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(Response.json(moderation()));
+      await detect(TEXT, { ...options, fetch: fetcher });
+      expect(fetcher.mock.calls[0][0]).toBe(expected);
+      expect(fetcher.mock.calls[0][1]?.headers).toEqual({
+        "Content-Type": "application/json",
+      });
+    }
+  );
 
   it.each<HostedDetectOptions>([
     { baseURL: "http://detector.example.invalid/v1" },
@@ -150,57 +151,62 @@ describe("hosted detection", () => {
       endpoint: "https://detector.example.invalid/moderations",
     },
     { baseURL: "not-a-url" },
-  ])("rejects unsafe or ambiguous URLs without sending a request", async (options) => {
-    const fetcher = vi.fn<typeof fetch>();
-    await expect(
-      detect(TEXT, { ...options, apiKey: API_KEY, fetch: fetcher })
-    ).rejects.toMatchObject({ code: "SHIELD_INVALID_CONFIGURATION" });
-    expect(fetcher).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    301, 302, 303, 307, 308, 400, 401, 403, 413, 429, 500, 503, 504,
-  ])("rejects HTTP %s without exposing the key or service error body", async (status) => {
-    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(`private input ${API_KEY}`, {
-        status,
-        headers: {
-          Location: `https://redirect.example.invalid/private?key=${API_KEY}`,
-        },
-      })
-    );
-    let error: unknown;
-    try {
-      await detect(TEXT, { apiKey: API_KEY, fetch: fetcher });
-    } catch (caught) {
-      error = caught;
+  ])(
+    "rejects unsafe or ambiguous URLs without sending a request",
+    async (options) => {
+      const fetcher = vi.fn<typeof fetch>();
+      await expect(
+        detect(TEXT, { ...options, apiKey: API_KEY, fetch: fetcher })
+      ).rejects.toMatchObject({ code: "SHIELD_INVALID_CONFIGURATION" });
+      expect(fetcher).not.toHaveBeenCalled();
     }
-    expect(error).toBeInstanceOf(ShieldAPIError);
-    expect(error).toMatchObject({ status });
-    expect(fetcher).toHaveBeenCalledOnce();
-    expect(fetcher.mock.calls[0][1]?.redirect).toBe("manual");
-    expect(String(error)).not.toContain(API_KEY);
-    expect(String(error)).not.toContain("private input");
-  });
+  );
 
-  it.each([
-    307, 503,
-  ])("cancels an unread HTTP %s body without waiting for cleanup", async (status) => {
-    const cancel = vi.fn(() => new Promise<void>(() => undefined));
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode("private response"));
-      },
-      cancel,
-    });
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(new Response(body, { status }));
-    await expect(
-      detect(TEXT, { apiKey: API_KEY, fetch: fetcher })
-    ).rejects.toMatchObject({ code: "SHIELD_HTTP_ERROR", status });
-    expect(cancel).toHaveBeenCalledOnce();
-  });
+  it.each([301, 302, 303, 307, 308, 400, 401, 403, 413, 429, 500, 503, 504])(
+    "rejects HTTP %s without exposing the key or service error body",
+    async (status) => {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(`private input ${API_KEY}`, {
+          status,
+          headers: {
+            Location: `https://redirect.example.invalid/private?key=${API_KEY}`,
+          },
+        })
+      );
+      let error: unknown;
+      try {
+        await detect(TEXT, { apiKey: API_KEY, fetch: fetcher });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toBeInstanceOf(ShieldAPIError);
+      expect(error).toMatchObject({ status });
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(fetcher.mock.calls[0][1]?.redirect).toBe("manual");
+      expect(String(error)).not.toContain(API_KEY);
+      expect(String(error)).not.toContain("private input");
+    }
+  );
+
+  it.each([307, 503])(
+    "cancels an unread HTTP %s body without waiting for cleanup",
+    async (status) => {
+      const cancel = vi.fn(() => new Promise<void>(() => undefined));
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("private response"));
+        },
+        cancel,
+      });
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(new Response(body, { status }));
+      await expect(
+        detect(TEXT, { apiKey: API_KEY, fetch: fetcher })
+      ).rejects.toMatchObject({ code: "SHIELD_HTTP_ERROR", status });
+      expect(cancel).toHaveBeenCalledOnce();
+    }
+  );
 
   it("preserves the sanitized HTTP error when body cleanup rejects", async () => {
     const cancel = vi.fn(() => Promise.reject(new Error(API_KEY)));
@@ -263,29 +269,35 @@ describe("hosted detection", () => {
         },
       ],
     },
-  ])("rejects malformed responses instead of producing a clean verdict", async (data) => {
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(Response.json(data));
-    await expect(
-      detect(TEXT, { apiKey: API_KEY, fetch: fetcher })
-    ).rejects.toMatchObject({ code: "SHIELD_INVALID_RESPONSE" });
-  });
+  ])(
+    "rejects malformed responses instead of producing a clean verdict",
+    async (data) => {
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(Response.json(data));
+      await expect(
+        detect(TEXT, { apiKey: API_KEY, fetch: fetcher })
+      ).rejects.toMatchObject({ code: "SHIELD_INVALID_RESPONSE" });
+    }
+  );
 
   it.each([
     { truncated: false, windows: 0, max_windows: 8 },
     { truncated: false, windows: 9, max_windows: 8 },
-  ])("rejects impossible coverage even when the service claims it is complete", async (coverage) => {
-    const data = moderation();
-    data.results[0].shield.coverage = coverage;
-    await expect(
-      detect(TEXT, {
-        apiKey: API_KEY,
-        requireFullCoverage: true,
-        fetch: vi.fn<typeof fetch>().mockResolvedValue(Response.json(data)),
-      })
-    ).rejects.toMatchObject({ code: "SHIELD_INVALID_RESPONSE" });
-  });
+  ])(
+    "rejects impossible coverage even when the service claims it is complete",
+    async (coverage) => {
+      const data = moderation();
+      data.results[0].shield.coverage = coverage;
+      await expect(
+        detect(TEXT, {
+          apiKey: API_KEY,
+          requireFullCoverage: true,
+          fetch: vi.fn<typeof fetch>().mockResolvedValue(Response.json(data)),
+        })
+      ).rejects.toMatchObject({ code: "SHIELD_INVALID_RESPONSE" });
+    }
+  );
 
   it("reports partial coverage and supports requiring complete coverage", async () => {
     const data = moderation();
@@ -448,31 +460,31 @@ describe("hosted detection", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
-    "injection",
-    "unavailable",
-  ])("blocks the AI SDK provider call on %s", async (failure) => {
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockImplementation(async () =>
-        failure === "injection"
-          ? Response.json(moderation("shield", true, 0.95))
-          : new Response("Unavailable", { status: 503 })
+  it.each(["injection", "unavailable"])(
+    "blocks the AI SDK provider call on %s",
+    async (failure) => {
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockImplementation(async () =>
+          failure === "injection"
+            ? Response.json(moderation("shield", true, 0.95))
+            : new Response("Unavailable", { status: 503 })
+        );
+      const hosted = createHostedDetector({ apiKey: API_KEY, fetch: fetcher });
+      const provider = new MockLanguageModelV4();
+      const model = wrapLanguageModel({
+        model: provider,
+        middleware: shieldLanguageModelMiddleware({ detect: hosted.options() }),
+      });
+      await expect(
+        generateText({ model, prompt: TEXT, maxRetries: 0 })
+      ).rejects.toBeInstanceOf(
+        failure === "injection" ? InjectionDetectedError : ShieldAPIError
       );
-    const hosted = createHostedDetector({ apiKey: API_KEY, fetch: fetcher });
-    const provider = new MockLanguageModelV4();
-    const model = wrapLanguageModel({
-      model: provider,
-      middleware: shieldLanguageModelMiddleware({ detect: hosted.options() }),
-    });
-    await expect(
-      generateText({ model, prompt: TEXT, maxRetries: 0 })
-    ).rejects.toBeInstanceOf(
-      failure === "injection" ? InjectionDetectedError : ShieldAPIError
-    );
-    expect(provider.doGenerateCalls).toHaveLength(0);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
+      expect(provider.doGenerateCalls).toHaveLength(0);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  );
 });
 
 function abortableFetch(): typeof fetch {

@@ -10,6 +10,7 @@ import type { Serialized } from "@langchain/core/load/serializable";
 import type { BaseMessage } from "@langchain/core/messages";
 import type { LLMResult } from "@langchain/core/outputs";
 import { type HardenOptions, harden } from "../harden";
+import { isRecord } from "../type-guards";
 import {
   callProvider,
   createShield,
@@ -22,13 +23,8 @@ import {
   type ShieldProviderOptions,
   whenSettled,
 } from "./guard";
-import {
-  hardenTextItems,
-  isRecord,
-  rewriteSlots,
-  type TextSlot,
-  withOverrides,
-} from "./shared";
+import { hardenTextItems, withOverrides } from "./shared";
+import { rewriteSlots, type TextSlot } from "./streaming";
 
 export interface ShieldChatModelOptions extends ShieldProviderOptions {}
 

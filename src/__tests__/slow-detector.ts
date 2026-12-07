@@ -52,8 +52,8 @@ export async function settlesNow(promise: Promise<unknown>): Promise<boolean> {
  * and Anthropic SDKs' `Stream`. `read` counts the items taken from it.
  */
 export function abortableStream<T>(items: T[]) {
-  const controller = { abort: vi.fn() };
-  const read = vi.fn();
+  const controller = { abort: vi.fn<() => void>() };
+  const read = vi.fn<() => void>();
   const stream = (async function* () {
     for await (const item of items) {
       read();

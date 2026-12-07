@@ -21,3 +21,5 @@ export interface OutputFinding {
   /** Safe-to-log preview that never contains the full secret, e.g. "sk-proj-…9f2a" or "j***@example.com". */
   preview: string;
 }
+
+export type Verdict = Pick<OutputFinding, "severity" | "confidence">;

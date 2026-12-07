@@ -14,6 +14,7 @@
  * value.
  */
 
+import { asRecord, hasOwn } from "../type-guards";
 import { PATTERN_WORK, planPattern } from "./pattern";
 
 export interface SchemaViolation {
@@ -48,16 +49,6 @@ interface Run {
   /** Violations found so far, or `null` in a quiet run, which only needs to know whether the value is valid. */
   out: SchemaViolation[] | null;
   max: number;
-}
-
-function asRecord(value: unknown): JsonRecord | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as JsonRecord)
-    : undefined;
-}
-
-function hasOwn(record: object, key: string): boolean {
-  return Object.getOwnPropertyDescriptor(record, key) !== undefined;
 }
 
 function isNumber(value: unknown): value is number {

@@ -15,8 +15,9 @@
 import type { DetectResult } from "../detect";
 import type { BlockedFinding, InjectionSource } from "../errors";
 import type { ToolPolicy, ToolPolicyDecision } from "../policy";
+import { isNonEmptyString, isRecord } from "../type-guards";
 import { createShield, jsonText, type ShieldProviderOptions } from "./guard";
-import { decodeTextBlob, isRecord } from "./shared";
+import { joined, list, resourceText } from "./shared";
 
 /** What the input and tool output guardrails put in `outputInfo`. */
 export interface ShieldInjectionInfo {
@@ -224,30 +225,10 @@ const MEDIA_PARTS = new Map<string, readonly string[]>([
   ["computer_screenshot", ["data"]],
 ]);
 
-function isString(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
-}
-
-function joined(texts: string[]): string {
-  return texts.filter(Boolean).join("\n");
-}
-
-const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
-
 function isMedia(part: Record<string, unknown>): boolean {
   const fields =
     typeof part.type === "string" ? MEDIA_PARTS.get(part.type) : undefined;
   return fields?.some((field) => field in part) ?? false;
-}
-
-/** Text of an MCP embedded resource: its text, or a text blob decoded. */
-function resourceText(resource: unknown): string {
-  if (!isRecord(resource)) {
-    return "";
-  }
-  return typeof resource.text === "string"
-    ? resource.text
-    : decodeTextBlob(resource.blob, resource.mimeType);
 }
 
 /**
@@ -263,7 +244,7 @@ function partText(part: Record<string, unknown>): string | undefined {
     return resourceText(part.resource);
   }
   if (part.type === "resource_link") {
-    return joined([part.title, part.description].filter(isString));
+    return joined([part.title, part.description].filter(isNonEmptyString));
   }
   return isMedia(part) ? "" : undefined;
 }
@@ -310,7 +291,9 @@ function toolItemText(item: Record<string, unknown>): string {
     case "shell_call_output":
       return joined(
         list(item.output).map((out) =>
-          isRecord(out) ? joined([out.stdout, out.stderr].filter(isString)) : ""
+          isRecord(out)
+            ? joined([out.stdout, out.stderr].filter(isNonEmptyString))
+            : ""
         )
       );
     case "apply_patch_call_output":
@@ -344,7 +327,7 @@ function* inputTexts(input: unknown): Generator<[string, InjectionSource]> {
 }
 
 function instructionsOf(agent: AgentLike): string | undefined {
-  return isString(agent.instructions) ? agent.instructions : undefined;
+  return isNonEmptyString(agent.instructions) ? agent.instructions : undefined;
 }
 
 /** Tool call arguments as the tool gets them: parsed JSON, or the string when it isn't JSON. */

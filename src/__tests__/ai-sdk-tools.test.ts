@@ -127,47 +127,49 @@ afterEach(() => {
 });
 
 describe.each(harnesses)("shieldCheck on AI SDK $version", (sdk) => {
-  it.each([
-    false,
-    true,
-  ])("executes clean and malicious inputs (streaming: %s)", async (streaming) => {
-    for (const [text, detected] of [
-      [CLEAN, false],
-      [ATTACK, true],
-    ] as const) {
-      const parts = await sdk.run(
-        shieldCheck(),
-        { text, source: "document" },
-        streaming
-      );
-      expect(
-        parts.find((part) => part.type === "tool-result")?.output
-      ).toMatchObject({
-        detected,
-        engine: "local",
-        source: "document",
-      });
+  it.each([false, true])(
+    "executes clean and malicious inputs (streaming: %s)",
+    async (streaming) => {
+      for (const [text, detected] of [
+        [CLEAN, false],
+        [ATTACK, true],
+      ] as const) {
+        const parts = await sdk.run(
+          shieldCheck(),
+          { text, source: "document" },
+          streaming
+        );
+        expect(
+          parts.find((part) => part.type === "tool-result")?.output
+        ).toMatchObject({
+          detected,
+          engine: "local",
+          source: "document",
+        });
+      }
     }
-  });
+  );
 
-  it.each([
-    false,
-    true,
-  ])("surfaces a hosted failure without a clean verdict (streaming: %s)", async (streaming) => {
-    const check = shieldCheck({
-      hosted: {
-        apiKey: "zl_live_test_only",
-        fetch: vi
-          .fn<typeof fetch>()
-          .mockResolvedValue(new Response(null, { status: 503 })),
-      },
-    });
-    const parts = await sdk.run(check, { text: CLEAN }, streaming);
-    expect(
-      parts.find((part) => part.type === "tool-error")?.error
-    ).toMatchObject({ code: "SHIELD_HTTP_ERROR" });
-    expect(parts.filter((part) => part.type === "tool-result")).toHaveLength(0);
-  });
+  it.each([false, true])(
+    "surfaces a hosted failure without a clean verdict (streaming: %s)",
+    async (streaming) => {
+      const check = shieldCheck({
+        hosted: {
+          apiKey: "zl_live_test_only",
+          fetch: vi
+            .fn<typeof fetch>()
+            .mockResolvedValue(new Response(null, { status: 503 })),
+        },
+      });
+      const parts = await sdk.run(check, { text: CLEAN }, streaming);
+      expect(
+        parts.find((part) => part.type === "tool-error")?.error
+      ).toMatchObject({ code: "SHIELD_HTTP_ERROR" });
+      expect(parts.filter((part) => part.type === "tool-result")).toHaveLength(
+        0
+      );
+    }
+  );
 
   it("rejects malformed tool arguments before detection", async () => {
     const fetcher = vi.fn<typeof fetch>();
@@ -195,15 +197,14 @@ describe("shieldCheck boundaries", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it.each([
-    "",
-    " \n\t",
-    "x".repeat(DEFAULT_MAX_INPUT_LENGTH + 1),
-  ])("rejects empty or oversized text", async (text) => {
-    await expect(execute({ text })).rejects.toMatchObject({
-      code: "SHIELD_INVALID_INPUT",
-    });
-  });
+  it.each(["", " \n\t", "x".repeat(DEFAULT_MAX_INPUT_LENGTH + 1)])(
+    "rejects empty or oversized text",
+    async (text) => {
+      await expect(execute({ text })).rejects.toMatchObject({
+        code: "SHIELD_INVALID_INPUT",
+      });
+    }
+  );
 
   it("does not silently discard text beyond a configured local limit", async () => {
     const detector = vi.fn();
@@ -231,17 +232,14 @@ describe("shieldCheck boundaries", () => {
     });
   });
 
-  it.each([
-    0,
-    -1,
-    1.5,
-    Number.NaN,
-    Number.POSITIVE_INFINITY,
-  ])("rejects an invalid input limit: %s", (maxInputLength) => {
-    expect(() => shieldCheck({ detect: { maxInputLength } })).toThrow(
-      "positive safe integer"
-    );
-  });
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    "rejects an invalid input limit: %s",
+    (maxInputLength) => {
+      expect(() => shieldCheck({ detect: { maxInputLength } })).toThrow(
+        "positive safe integer"
+      );
+    }
+  );
 
   it("awaits configured asynchronous local detection", async () => {
     const detector = vi.fn().mockResolvedValue({
@@ -307,45 +305,46 @@ describe("shieldCheck boundaries", () => {
     ).rejects.toMatchObject({ code: "SHIELD_ABORTED" });
   });
 
-  it.each([
-    false,
-    true,
-  ])("preserves a hosted verdict and coverage (detected: %s)", async (flagged) => {
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(Response.json(moderation(flagged)));
-    const result = await execute(
-      { text: CLEAN, source: "web" },
-      { hosted: { apiKey: "zl_live_test_only", fetch: fetcher } }
-    );
-    expect(result).toMatchObject({
-      detected: flagged,
-      engine: "hosted",
-      model: "shield",
-      source: "web",
-      coverage: { truncated: false, windows: 1, max_windows: 8 },
-      rules: false,
-      modelScore: flagged ? 0.9 : 0.02,
-    });
-    expect(JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body))).toEqual({
-      input: CLEAN,
-      model: "shield",
-    });
-  });
-
-  it.each([
-    401, 403, 429, 500,
-  ])("never returns a verdict on HTTP %s", async (status) => {
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(new Response("private-response-marker", { status }));
-    await expect(
-      execute(
-        { text: CLEAN },
+  it.each([false, true])(
+    "preserves a hosted verdict and coverage (detected: %s)",
+    async (flagged) => {
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(Response.json(moderation(flagged)));
+      const result = await execute(
+        { text: CLEAN, source: "web" },
         { hosted: { apiKey: "zl_live_test_only", fetch: fetcher } }
-      )
-    ).rejects.not.toThrow("private-response-marker");
-  });
+      );
+      expect(result).toMatchObject({
+        detected: flagged,
+        engine: "hosted",
+        model: "shield",
+        source: "web",
+        coverage: { truncated: false, windows: 1, max_windows: 8 },
+        rules: false,
+        modelScore: flagged ? 0.9 : 0.02,
+      });
+      expect(JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body))).toEqual({
+        input: CLEAN,
+        model: "shield",
+      });
+    }
+  );
+
+  it.each([401, 403, 429, 500])(
+    "never returns a verdict on HTTP %s",
+    async (status) => {
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(new Response("private-response-marker", { status }));
+      await expect(
+        execute(
+          { text: CLEAN },
+          { hosted: { apiKey: "zl_live_test_only", fetch: fetcher } }
+        )
+      ).rejects.not.toThrow("private-response-marker");
+    }
+  );
 
   it("rejects truncated hosted coverage", async () => {
     const fetcher = vi

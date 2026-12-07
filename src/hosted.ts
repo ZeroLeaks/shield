@@ -1,5 +1,6 @@
 import type { DetectOptions, DetectResult } from "./detect";
 import { ShieldError } from "./errors";
+import { isJsonObject as record } from "./type-guards";
 
 export const SHIELD_API_BASE_URL = "https://api.zeroleaks.ai/v1";
 export const SHIELD_MODELS = [
@@ -128,10 +129,6 @@ function requestKey(
     );
   }
   return key;
-}
-
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function probability(value: unknown): value is number {

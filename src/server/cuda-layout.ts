@@ -1,3 +1,4 @@
+import { isJsonObject as record } from "../type-guards";
 export interface CpuLayoutNode {
   node: string;
   operator: string;
@@ -6,10 +7,6 @@ export interface CpuLayoutNode {
 }
 
 const TRANSPOSE_NODE = /^node_transpose_([1-9]\d*)$/;
-
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function shape(value: unknown, type: string): number[] | undefined {
   if (!(Array.isArray(value) && record(value[0]))) {
@@ -60,8 +57,12 @@ function transposeShapes(
   ];
 }
 
-/** Only the reviewed Q4 graph's bounded layout copies and token-pooling indices. */
-function reviewedNode(value: CpuLayoutNode): boolean {
+/**
+ * Only the reviewed graph's bounded layout copies and token-pooling indices.
+ * Shield 1's Q4 and the fp32 export share the dynamo graph's attention and
+ * rotary transposes and pooling; only the export's numbered Equal differs.
+ */
+function reviewedNode(value: CpuLayoutNode, equalNode: string): boolean {
   if (value.operator === "Transpose") {
     const expected = transposeShapes(value.node, value.inputs);
     return Boolean(
@@ -78,7 +79,7 @@ function reviewedNode(value: CpuLayoutNode): boolean {
   if (!(Number.isSafeInteger(width) && width) || width < 1 || width > 512) {
     return false;
   }
-  if (value.operator === "Equal" && value.node === "node_Equal_4623") {
+  if (value.operator === "Equal" && value.node === equalNode) {
     return (
       matches(value.inputs, [{ int64: [1, width] }, { int64: [] }]) &&
       matches(value.outputs, [{ bool: [1, width] }])
@@ -94,7 +95,8 @@ function reviewedNode(value: CpuLayoutNode): boolean {
 
 export function assertCpuLayoutNodes(
   value: unknown,
-  windows: number
+  windows: number,
+  equalNode: string
 ): Map<string, number> {
   if (
     !(Array.isArray(value) && Number.isSafeInteger(windows)) ||
@@ -110,12 +112,15 @@ export function assertCpuLayoutNodes(
       !record(item) ||
       typeof item.node !== "string" ||
       typeof item.operator !== "string" ||
-      !reviewedNode({
-        node: item.node,
-        operator: item.operator,
-        inputs: item.inputs,
-        outputs: item.outputs,
-      })
+      !reviewedNode(
+        {
+          node: item.node,
+          operator: item.operator,
+          inputs: item.inputs,
+          outputs: item.outputs,
+        },
+        equalNode
+      )
     ) {
       throw new Error("Unreviewed CPU layout node or tensor shape");
     }

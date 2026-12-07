@@ -19,6 +19,7 @@ export class Capacity {
   private active = 0;
   private readonly waiting: Waiting[] = [];
   private readonly idle: (() => void)[] = [];
+  private readonly queuedListeners = new Set<() => void>();
   private draining = false;
   private completed = 0;
   private rejected = 0;
@@ -43,6 +44,14 @@ export class Capacity {
     this.limit = limit;
     this.maxQueue = maxQueue;
     this.timeoutMs = timeoutMs;
+  }
+
+  /** Calls `listener` whenever a request starts waiting; returns its removal. */
+  onQueued(listener: () => void): () => void {
+    this.queuedListeners.add(listener);
+    return () => {
+      this.queuedListeners.delete(listener);
+    };
   }
 
   snapshot(): CapacityMetrics {
@@ -135,6 +144,9 @@ export class Capacity {
       );
       signal.addEventListener("abort", cancel, { once: true });
       this.waiting.push(waiting);
+      for (const listener of this.queuedListeners) {
+        listener();
+      }
     });
   }
 

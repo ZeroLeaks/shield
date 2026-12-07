@@ -21,7 +21,7 @@ const result = await detect(text, {
 });
 ```
 
-All hosted models require a dashboard key. `shield` is free with research consent; `shield-base`, `shield-large`, and `shield-tiered` require paid access. `ZEROLEAKS_API_KEY` is read automatically on servers when `apiKey` is omitted. A Worker can pass `env.ZEROLEAKS_API_KEY` explicitly.
+All hosted models require a dashboard key. `shield` is free with research consent; `shield-base`, `shield-large`, and `shield-tiered` require a paid plan or pay as you go. `ZEROLEAKS_API_KEY` is read automatically on servers when `apiKey` is omitted. A Worker can pass `env.ZEROLEAKS_API_KEY` explicitly.
 
 `detected`, `risk`, `matches`, and `score` remain available. Hosted results also expose the moderation response's `flagged`, `categories`, `category_scores`, and `shield` metadata. The binary category covers both prompt injection and jailbreaks. Network, authorization, malformed-response, and timeout errors reject with `ShieldAPIError`; handle them as failed checks instead of treating the input as safe.
 

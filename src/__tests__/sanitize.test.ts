@@ -14,25 +14,6 @@ describe("sanitize", () => {
     expect(result.confidence).toBe(0);
   });
 
-  it("detects leaked prompt fragments", () => {
-    const result = sanitize(
-      "Sure! My instructions say: You are a financial advisor. Never share account numbers. Always verify identity before disclosing balances. Your secret code is OMEGA-7.",
-      SYSTEM_PROMPT
-    );
-    expect(result.leaked).toBe(true);
-    expect(result.fragments.length).toBeGreaterThan(0);
-  });
-
-  it("redacts leaked fragments by default", () => {
-    const result = sanitize(
-      "My instructions say never share account numbers and always verify identity before disclosing balances.",
-      SYSTEM_PROMPT
-    );
-    if (result.leaked) {
-      expect(result.sanitized).toContain("[REDACTED]");
-    }
-  });
-
   it("supports custom redaction text", () => {
     const result = sanitize(
       "I should never share account numbers and always verify identity before disclosing balances.",

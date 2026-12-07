@@ -1,6 +1,11 @@
 import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
-import type { ArtifactManifest } from "./artifacts";
+import { isJsonObject as record } from "../type-guards";
+import {
+  type ArtifactManifest,
+  type LargeArtifactSpec,
+  largeArtifact,
+} from "./artifacts";
 import { assertCpuLayoutNodes } from "./cuda-layout";
 
 const ALLOWED_CPU_OPERATORS = new Set([
@@ -20,11 +25,22 @@ const ALLOWED_CPU_OPERATORS = new Set([
   "Identity",
 ]);
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+/** The ONNX files the session reads, by hash, exactly as the manifest pins them. */
+function sameModelFiles(
+  value: unknown,
+  spec: LargeArtifactSpec,
+  files: Record<string, string>
+): boolean {
+  return (
+    record(value) &&
+    Object.keys(value).length === spec.files.length &&
+    spec.files.every(
+      (file) => typeof files[file] === "string" && value[file] === files[file]
+    )
+  );
 }
 
-/** Require the boot-time kernel check for the exact Q4 file before accepting traffic. */
+/** Require the boot-time kernel check for the exact selected Large files before accepting traffic. */
 export async function assertCudaValidation(
   path: string | undefined,
   manifest: ArtifactManifest
@@ -33,16 +49,19 @@ export async function assertCudaValidation(
     throw new Error("CUDA serving requires its local validation report");
   }
   const value: unknown = JSON.parse(await readFile(path, "utf8"));
-  const hash = manifest.artifacts["l7a-q4"]?.files["onnx/model_q4.onnx"];
+  const { name, spec, artifact } = largeArtifact(manifest);
+  const hash = artifact.files[spec.model];
   if (
     !record(value) ||
     value.passed !== true ||
     value.onnxruntime_version !== "1.21.0" ||
     value.cuda_window_batch !== 1 ||
     value.tf32_disabled !== true ||
-    value.placement_policy !== "cuda-arithmetic-cpu-reviewed-layout-v2" ||
+    value.large_artifact !== name ||
+    value.placement_policy !== spec.placement_policy ||
     value.model_sha256 !== hash ||
     !hash ||
+    !sameModelFiles(value.model_files, spec, artifact.files) ||
     typeof value.tolerance !== "number" ||
     value.tolerance <= 0 ||
     value.tolerance > 0.000_01 ||
@@ -74,7 +93,8 @@ export async function assertCudaValidation(
   assertCudaPlacement(
     value.operator_placement,
     value.cpu_layout_nodes,
-    windows
+    windows,
+    spec
   );
   const node = value.node_validation;
   if (
@@ -82,6 +102,7 @@ export async function assertCudaValidation(
     node.passed !== true ||
     node.onnxruntime_version !== "1.21.0" ||
     node.model_sha256 !== hash ||
+    !sameModelFiles(node.model_files, spec, artifact.files) ||
     node.cuda_window_batch !== 1 ||
     !Array.isArray(node.comparisons) ||
     node.comparisons.length !== value.comparisons.length
@@ -100,18 +121,24 @@ export async function assertCudaValidation(
       throw new Error("Node CUDA parity validation failed");
     }
   }
-  assertCudaPlacement(node.operator_placement, node.cpu_layout_nodes, windows);
+  assertCudaPlacement(
+    node.operator_placement,
+    node.cpu_layout_nodes,
+    windows,
+    spec
+  );
 }
 
 export function assertCudaPlacement(
   value: unknown,
   layout: unknown,
-  windows: number
+  windows: number,
+  spec: Pick<LargeArtifactSpec, "gpu_operator" | "equal_node">
 ): void {
   if (!Array.isArray(value)) {
     throw new Error("CUDA operator placement evidence is missing");
   }
-  const layoutCounts = assertCpuLayoutNodes(layout, windows);
+  const layoutCounts = assertCpuLayoutNodes(layout, windows, spec.equal_node);
   let gpuMatmul = false;
   for (const placement of value) {
     if (
@@ -138,10 +165,10 @@ export function assertCudaPlacement(
     }
     gpuMatmul ||=
       placement.provider === "CUDAExecutionProvider" &&
-      placement.operator === "MatMulNBits";
+      placement.operator === spec.gpu_operator;
   }
   if (!gpuMatmul) {
-    throw new Error("CUDA validation did not observe quantized GPU compute");
+    throw new Error("CUDA validation did not observe GPU matrix compute");
   }
   if (layoutCounts.size > 0) {
     throw new Error("CPU layout evidence does not match operator totals");

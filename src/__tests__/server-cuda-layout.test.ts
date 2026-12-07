@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
+import { LARGE_ARTIFACTS } from "../server/artifacts";
 import {
   assertCpuLayoutNodes,
   type CpuLayoutNode,
 } from "../server/cuda-layout";
 import { assertCudaPlacement } from "../server/cuda-validation";
+
+const Q4 = LARGE_ARTIFACTS["l7a-q4"];
+const FP32 = LARGE_ARTIFACTS["l7a-fp32"];
 
 const query: CpuLayoutNode = {
   node: "node_transpose_1",
@@ -47,7 +51,27 @@ describe("reviewed Q4 CPU layout nodes", () => {
         outputs: [{ int64: [1] }],
       },
     ];
-    expect(assertCpuLayoutNodes(nodes, 1).get("Transpose")).toBe(4);
+    expect(assertCpuLayoutNodes(nodes, 1, Q4.equal_node).get("Transpose")).toBe(
+      4
+    );
+  });
+
+  it("accepts each export's pooling Equal only under its own artifact", () => {
+    const equal = (node: string): CpuLayoutNode => ({
+      node,
+      operator: "Equal",
+      inputs: [{ int64: [1, 7] }, { int64: [] }],
+      outputs: [{ bool: [1, 7] }],
+    });
+    expect(() =>
+      assertCpuLayoutNodes([equal(FP32.equal_node)], 1, FP32.equal_node)
+    ).not.toThrow();
+    expect(() =>
+      assertCpuLayoutNodes([equal(Q4.equal_node)], 1, FP32.equal_node)
+    ).toThrow();
+    expect(() =>
+      assertCpuLayoutNodes([equal(FP32.equal_node)], 1, Q4.equal_node)
+    ).toThrow();
   });
 
   it.each([
@@ -64,13 +88,17 @@ describe("reviewed Q4 CPU layout nodes", () => {
     { inputs: [{ float16: [1, 512, 16, 128] }] },
   ])("rejects a changed node, operation or tensor role %j", (override) => {
     expect(() =>
-      assertCpuLayoutNodes([{ ...query, ...override }], 1)
+      assertCpuLayoutNodes([{ ...query, ...override }], 1, Q4.equal_node)
     ).toThrow();
   });
 
   it("limits each named CPU node to one execution per window", () => {
-    expect(() => assertCpuLayoutNodes([query, query], 1)).toThrow();
-    expect(assertCpuLayoutNodes([query, query], 2).get("Transpose")).toBe(2);
+    expect(() =>
+      assertCpuLayoutNodes([query, query], 1, Q4.equal_node)
+    ).toThrow();
+    expect(
+      assertCpuLayoutNodes([query, query], 2, Q4.equal_node).get("Transpose")
+    ).toBe(2);
   });
 
   it("requires node evidence to account for every CPU transpose", () => {
@@ -86,8 +114,11 @@ describe("reviewed Q4 CPU layout nodes", () => {
         executions: 2,
       },
     ];
-    expect(() => assertCudaPlacement(placement, [query], 1)).toThrow();
+    expect(() => assertCudaPlacement(placement, [query], 1, Q4)).toThrow();
     placement[1].executions = 1;
-    expect(() => assertCudaPlacement(placement, [query], 1)).not.toThrow();
+    expect(() => assertCudaPlacement(placement, [query], 1, Q4)).not.toThrow();
+    expect(() => assertCudaPlacement(placement, [query], 1, FP32)).toThrow(
+      "GPU matrix compute"
+    );
   });
 });

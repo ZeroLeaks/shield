@@ -23,6 +23,29 @@ async function score(id, input) {
     if (input === "crash") {
       process.exit(1);
     }
+    if (input === "sigkill") {
+      process.kill(process.pid, "SIGKILL");
+    }
+    if (input === "fatal-stall") {
+      process.send({ type: "fatal", reason: "stall" });
+      return;
+    }
+    if (input === "stall") {
+      // The token count stalled twice: this request fails, the worker stays.
+      process.send({ type: "release", gateId });
+      process.send({ type: "error", id, cancelled: false, scope: "request" });
+      requests.delete(id);
+      return;
+    }
+    if (input === "inference-error") {
+      process.send({ type: "release", gateId });
+      process.send({ type: "error", id, cancelled: false });
+      requests.delete(id);
+      return;
+    }
+    if (input === "respawn-tokenizer") {
+      process.send({ type: "tokenizer", reason: "stall" });
+    }
     if (input === "block") {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
     }
@@ -54,6 +77,39 @@ async function score(id, input) {
   requests.delete(id);
 }
 
+/**
+ * Span scoring with a blocking native batch per "block" input. Like the real
+ * worker, a cancel is read only between batches, and the reply to the last
+ * batch goes out before a cancel that arrived during it is read.
+ */
+async function scoreMany(id, inputs) {
+  const request = { cancelled: false };
+  requests.set(id, request);
+  for (const _input of inputs) {
+    const gateId = ++nextGate;
+    const granted = await new Promise((resolve) => {
+      gates.set(gateId, resolve);
+      process.send({ type: "acquire", id, gateId });
+    });
+    if (!granted) {
+      process.send({ type: "error", id, cancelled: true });
+      requests.delete(id);
+      return;
+    }
+    if (!request.cancelled) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    }
+    process.send({ type: "release", gateId });
+    if (request.cancelled) {
+      process.send({ type: "error", id, cancelled: true });
+      requests.delete(id);
+      return;
+    }
+  }
+  process.send({ type: "scores", id, scores: inputs.map(() => 0.75) });
+  requests.delete(id);
+}
+
 process.on("message", (message) => {
   switch (message.type) {
     case "init":
@@ -64,6 +120,21 @@ process.on("message", (message) => {
       break;
     case "score":
       score(message.id, message.input);
+      break;
+    case "scoreMany":
+      if (message.inputs.every((input) => input.startsWith("block"))) {
+        scoreMany(message.id, message.inputs);
+      } else if (message.inputs.includes("fail")) {
+        process.send({ type: "error", id: message.id, cancelled: false });
+      } else {
+        process.send({
+          type: "scores",
+          id: message.id,
+          scores: message.inputs
+            .filter((input) => input !== "drop")
+            .map((input) => (input === "attack" ? 0.75 : 0.25)),
+        });
+      }
       break;
     case "cancel":
       if (requests.has(message.id)) {

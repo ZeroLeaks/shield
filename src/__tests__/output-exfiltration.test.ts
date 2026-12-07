@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   detectExfiltration,
   type ExfiltrationOptions,
-  isAllowedHost,
 } from "../output/exfiltration";
+import { isAllowedHost } from "../output/hosts";
 import type { OutputFinding } from "../output/types";
 
 function scan(text: string, options?: ExfiltrationOptions): OutputFinding[] {

@@ -1,4 +1,4 @@
-import { codeRanges, insideAny } from "./exfiltration";
+import { codeRanges, insideAny } from "./code-spans";
 import type { OutputFinding, Severity } from "./types";
 import {
   filterFindings,

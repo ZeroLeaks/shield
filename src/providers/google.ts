@@ -4,6 +4,7 @@
  */
 
 import { type HardenOptions, harden } from "../harden";
+import { isRecord } from "../type-guards";
 import {
   callProvider,
   createShield,
@@ -16,17 +17,14 @@ import {
   type ShieldProviderOptions,
   whenSettled,
 } from "./guard";
+import { decodeTextBlob, hardenTextItems, withOverrides } from "./shared";
 import {
   chunkedReplay,
   createSlotSanitizer,
-  decodeTextBlob,
-  hardenTextItems,
-  isRecord,
+  isAsyncIterable,
   rewriteSlots,
   type TextSlot,
-  withOverrides,
-} from "./shared";
-import { isAsyncIterable } from "./utils";
+} from "./streaming";
 
 export interface ShieldGoogleGenAIOptions extends ShieldProviderOptions {}
 
