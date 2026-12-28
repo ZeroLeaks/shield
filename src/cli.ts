@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * The `zeroleaks-shield` command. It has one subcommand, `mcp-proxy`, and
- * loads nothing but this package: no MCP SDK, no network.
+ * The `zeroleaks-shield` command. Reporting is opt-in. Ordinary proxy use stays offline.
  */
 
 import { USAGE as PROXY_USAGE, parseProxyArgs } from "./mcp-proxy/args";
+import { createReportLink } from "./mcp-proxy/reporting";
 import { EXIT_USAGE, runProxy } from "./mcp-proxy/run";
 
 /** Set by the build. Absent when the source runs unbuilt. */
@@ -17,6 +17,9 @@ const USAGE = `Usage: zeroleaks-shield <command> [options]
 
 Commands:
   mcp-proxy    Run a stdio MCP server behind Shield
+  mcp-link <scan-id> <policy-file> <new-key-file> <tool> [tool ...]
+               Create a private signing key locally and print a public link
+               for up to 16 tools. Keep the key outside the server sandbox.
 
 Options:
   -h, --help       Show this help
@@ -40,6 +43,17 @@ async function main(argv: string[]): Promise<number> {
   if (command === "-v" || command === "--version") {
     process.stdout.write(`${VERSION}\n`);
     return 0;
+  }
+  if (command === "mcp-link") {
+    try {
+      process.stdout.write(`${createReportLink(rest)}\n`);
+      return 0;
+    } catch {
+      return usageError(
+        "Cannot create link. Check the scan ID, policy, tool names and unused key path.",
+        USAGE
+      );
+    }
   }
   if (command !== "mcp-proxy") {
     return usageError(
