@@ -206,6 +206,8 @@ The wrapper also pins each tool's definition and drops a tool whose definition l
 
 `--policy <file>` adds a JSON tool policy, `--pins <file>` keeps tool pins across runs, and `--log <file>` appends one JSON line per decision, with names and reasons only. It wraps stdio servers, not remote HTTP ones. See the [MCP proxy docs](https://zeroleaks.ai/docs/shield-sdk/providers/mcp-proxy).
 
+With a matching Platform deployment, `mcp-link` generates a local key and public descriptor for one report. After enrollment, `--report-id` and `--report-key` opt in to [signed proxy decisions](https://zeroleaks.ai/docs/shield-sdk/providers/mcp-proxy#signed-decisions). The proxy sends selected tool counts, timestamps, identifiers and hashes. Ordinary proxy use stays offline.
+
 **Tool calls.** Detection misses some injections, so limit what the agent can do after it read content you can't trust. `createToolPolicy()` refuses undeclared tools, arguments that don't match the tool's schema, tools on a deny list, and calls past a limit; once the session has read untrusted content, it refuses tools that send data out unless the destination is allowed or you approve:
 
 ```typescript

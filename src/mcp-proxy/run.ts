@@ -15,6 +15,7 @@ import { createLineReader } from "./jsonrpc";
 import { createPinsSaver, loadPins, type PinsSaver } from "./pins-file";
 import { PolicyFileError, parsePolicyFile } from "./policy-file";
 import { createMcpProxy } from "./proxy";
+import { createReporter, type ProxyReporter } from "./reporting";
 
 /** Bad arguments or a bad policy, pins, or log file. */
 export const EXIT_USAGE = 2;
@@ -61,16 +62,17 @@ interface Setup {
   pins?: ToolPins;
   pinsSaver?: PinsSaver;
   log?: DecisionLog;
+  reporter?: ProxyReporter;
 }
 
 /** Reads the policy and pins files and opens the log. Reports what is wrong and returns `null` when one can't be used. */
 function setUp(args: ProxyArgs): Setup | null {
   const setup: Setup = {};
+  let policyText = "";
   if (args.policyFile !== undefined) {
     try {
-      setup.policy = createToolPolicy(
-        parsePolicyFile(readFileSync(args.policyFile, "utf8"))
-      );
+      policyText = readFileSync(args.policyFile, "utf8");
+      setup.policy = createToolPolicy(parsePolicyFile(policyText));
     } catch (error) {
       const problems =
         error instanceof PolicyFileError ? error.problems : [detailOf(error)];
@@ -100,6 +102,22 @@ function setUp(args: ProxyArgs): Setup | null {
       });
     } catch (error) {
       say(`cannot open log ${file}: ${detailOf(error)}`);
+      return null;
+    }
+  }
+  if (args.reportKey && args.reportId) {
+    try {
+      setup.reporter = createReporter(
+        args.reportKey,
+        args.reportId,
+        policyText,
+        say
+      );
+    } catch {
+      setup.log?.close();
+      say(
+        "Cannot open the signing key. Check ownership, permissions and the report link."
+      );
       return null;
     }
   }
@@ -176,12 +194,14 @@ export async function runProxy(args: ProxyArgs): Promise<number> {
     child = await start(args);
   } catch (error) {
     setup.log?.close();
+    await setup.reporter?.close();
     return spawnFailure(args.command, error);
   }
   const { stdin: toChild, stdout: fromChild } = child;
   if (!(toChild && fromChild)) {
     child.kill("SIGKILL");
     setup.log?.close();
+    await setup.reporter?.close();
     say("cannot reach the server's stdin and stdout");
     return EXIT_FAILURE;
   }
@@ -230,7 +250,12 @@ export async function runProxy(args: ProxyArgs): Promise<number> {
     onFlaggedTools: args.onFlaggedTools,
     policy: setup.policy,
     pins: setup.pins,
-    log: setup.log,
+    log: {
+      write(decision) {
+        setup.log?.write(decision);
+        setup.reporter?.observe(decision);
+      },
+    },
     onToolsListed: () => {
       setup.pinsSaver?.save();
     },
@@ -253,6 +278,7 @@ export async function runProxy(args: ProxyArgs): Promise<number> {
       process.off("exit", killOnExit);
       await setup.pinsSaver?.save();
       setup.log?.close();
+      await setup.reporter?.close();
       resolve(code);
     };
 

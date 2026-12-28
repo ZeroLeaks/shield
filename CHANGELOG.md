@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.4.0] - 2026-12-28
+
+- Added optional signed proxy reports. `mcp-link` creates a local signing key. `mcp-proxy` sends selected tool decision counts to a registered Platform report only with both reporting flags. Local checks continue during delivery failures.
+
 ## [2.3.0] - 2026-12-28
 
 - Added: channels. `detect(input, { channel })`, `createHostedDetector({ channel })`, and the local `DetectOptions.channel` say where a text reaches the model, using the hosted API's vocabulary (`SHIELD_CHANNELS`: `user`, `tool_result`, `document`, `email`, `web_page`, `mcp_description`, `skill_file`, `agent_message`, `system_prompt`, `unspecified`). The caller asserts the channel; a declared channel may later relax or tighten hosted detection, so never declare tool output a `document`. Hosted results report the applied `shield.channel` and `shield.threshold` when the server states them.
