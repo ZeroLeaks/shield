@@ -1,10 +1,16 @@
 // biome-ignore-all lint/performance/noBarrelFile: this is the package's public entry point.
 
+export {
+  isShieldChannel,
+  SHIELD_CHANNELS,
+  type ShieldChannel,
+} from "./channels";
 export { type AsyncDetector, anyOf } from "./combine";
 export {
   type ConversationDetectOptions,
   type ConversationDetectResult,
   type ConversationMessage,
+  type DetectContext,
   type DetectNormalizationOptions,
   type DetectOptions as LocalDetectOptions,
   type DetectResult as LocalDetectResult,

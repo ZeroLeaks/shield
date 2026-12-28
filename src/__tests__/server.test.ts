@@ -807,3 +807,47 @@ describe("private inference HTTP boundary", () => {
     });
   });
 });
+
+describe("private inference channels", () => {
+  const channelPost = (
+    url: string,
+    body: unknown,
+    channels?: string
+  ): Promise<Response> =>
+    fetch(`${url}/classify`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TOKEN}`,
+        "content-type": "application/json",
+        ...(channels === undefined ? {} : { "x-shield-channels": channels }),
+      },
+      body: JSON.stringify(body),
+    });
+
+  it("accepts one channel per input and decides as without them", async () => {
+    const classify = vi.fn(async (..._args: unknown[]) => RESULT);
+    const url = await serve({ revision: "revision", classify });
+    const body = { model: "shield", input: ["first", "second"] };
+    const plain = await (await channelPost(url, body)).json();
+    const declared = await channelPost(url, body, "user,tool_result");
+    expect(declared.status).toBe(200);
+    expect(await declared.json()).toEqual(plain);
+    expect(classify).toHaveBeenCalledTimes(4);
+  });
+
+  it("rejects unknown or miscounted channels before any model work", async () => {
+    const classify = vi.fn(async (..._args: unknown[]) => RESULT);
+    const url = await serve({ revision: "revision", classify });
+    const body = { model: "shield", input: ["first", "second"] };
+    for (const channels of ["user", "user,pdf", "user,tool_result,user", ""]) {
+      const response = await channelPost(url, body, channels);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: { code: "invalid_channel" },
+      });
+    }
+    // Channels travel in the header, never the body.
+    expect((await post(url, { ...body, channel: "user" })).status).toBe(400);
+    expect(classify).not.toHaveBeenCalled();
+  });
+});

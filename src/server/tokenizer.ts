@@ -4,16 +4,36 @@ import { createInterface, type Interface } from "node:readline";
 
 // Native tokenizers avoids transformers.js's quadratic full-text token counting.
 // Request text exists only in the process pipe and memory; nothing is written to disk.
-const SCRIPT = `
+// Counts follow model/special-tokens.ts: a special token's id in caller text
+// counts as the ids of its literal read as plain text (the unknown token
+// excepted), so the count matches the ids the model reads.
+export const TOKEN_COUNT_SCRIPT = `
 import json, sys
 from tokenizers import Tokenizer
 tokenizer = Tokenizer.from_file(sys.argv[1])
 tokenizer.no_padding()
 tokenizer.no_truncation()
+with open(sys.argv[1], encoding="utf-8") as file:
+    model = json.load(file).get("model") or {}
+if model.get("type") == "Unigram":
+    unknown = model.get("unk_id")
+else:
+    unknown = tokenizer.token_to_id(model["unk_token"]) if model.get("unk_token") else None
+special = {i: t.content for i, t in tokenizer.get_added_tokens_decoder().items() if t.special and i != unknown and t.content}
+def encode(text):
+    return tokenizer.encode(text, add_special_tokens=False).ids
+def plain(text):
+    ids = encode(text)
+    if not any(i in special for i in ids):
+        return ids
+    if len(text) < 2:
+        raise SystemExit("tokenizer encodes a single character as a special token")
+    return plain(text[0]) + plain(text[1:])
+escaped = {i: len(plain(content)) for i, content in special.items()}
 print("ready", flush=True)
 for line in sys.stdin:
     text = json.loads(line)
-    print(len(tokenizer.encode(text, add_special_tokens=False).ids), flush=True)
+    print(sum(escaped.get(i, 1) for i in encode(text)), flush=True)
 `;
 
 /**
@@ -84,7 +104,7 @@ interface Native {
 }
 
 function launch(python: string, tokenizerPath: string): Native {
-  const child = spawn(python, ["-u", "-c", SCRIPT, tokenizerPath], {
+  const child = spawn(python, ["-u", "-c", TOKEN_COUNT_SCRIPT, tokenizerPath], {
     stdio: ["pipe", "pipe", "ignore"],
     env: { ...process.env, TOKENIZERS_PARALLELISM: "false" },
   });

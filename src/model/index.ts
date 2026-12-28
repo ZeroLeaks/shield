@@ -9,6 +9,7 @@ import type { DetectOptions, DetectResult } from "../detect";
 import { ShieldError } from "../errors";
 import { htmlText, looksLikeHtml } from "../html";
 import { importPeer } from "./peer";
+import { createTextEncoder, type TextEncoderTokenizer } from "./special-tokens";
 
 const PEER = "@huggingface/transformers";
 /** Shield's own model: multilingual, 12 layers, 256-token windows. The default. */
@@ -219,8 +220,7 @@ export interface DetailedModelDetector extends ModelDetector {
 }
 
 /** The parts of transformers.js this module uses. */
-interface Tokenizer {
-  encode(text: string, options?: { add_special_tokens?: boolean }): number[];
+interface Tokenizer extends TextEncoderTokenizer {
   pad_token_id?: number;
 }
 
@@ -247,6 +247,8 @@ interface Transformers {
 interface LoadedModel {
   transformers: Transformers;
   tokenizer: Tokenizer;
+  /** Caller text to ids, never to a special token's id (see special-tokens.ts). */
+  encodeText(text: string): number[];
   classifier: Classifier;
   /** Special tokens the tokenizer puts before and after a text. */
   head: number[];
@@ -362,6 +364,7 @@ async function loadModel(
   return {
     transformers,
     tokenizer,
+    encodeText: createTextEncoder(tokenizer),
     classifier,
     ...specialTokens(tokenizer),
     labelIndex: findLabel(
@@ -428,18 +431,13 @@ function chunkEnd(text: string, start: number): number {
  * would cut the closing special token instead.
  */
 function tokenize(loaded: LoadedModel, text: string, room: number): number[] {
-  const { tokenizer } = loaded;
   const ids: number[] = [];
   const end = Math.min(text.length, MAX_SCAN_CHARS);
   // Pieces end where every tokenizer splits (see cleanCut), so they
   // tokenize as they would in the whole text.
   for (let start = 0; start < end && ids.length < room; ) {
     const stop = chunkEnd(text, start);
-    ids.push(
-      ...tokenizer.encode(text.slice(start, stop), {
-        add_special_tokens: false,
-      })
-    );
+    ids.push(...loaded.encodeText(text.slice(start, stop)));
     start = stop;
   }
   return ids.slice(0, room);
@@ -733,8 +731,7 @@ export function createModelDetector(
     const prepared = prepareWindows(loaded, input, options, profile);
     const countTokens =
       options.countTokens ??
-      (async (text: string): Promise<number> =>
-        loaded.tokenizer.encode(text, { add_special_tokens: false }).length);
+      (async (text: string): Promise<number> => loaded.encodeText(text).length);
     const inputTokens = await countTokens(input);
     const textTokens =
       prepared.text === input ? inputTokens : await countTokens(prepared.text);

@@ -1,4 +1,9 @@
 import type { IncomingMessage } from "node:http";
+import {
+  DEFAULT_SHIELD_CHANNEL,
+  isShieldChannel,
+  type ShieldChannel,
+} from "../channels";
 import { SHIELD_MODELS, type ShieldModel } from "./classifier";
 import { cancellation, RequestError } from "./request-error";
 
@@ -66,11 +71,32 @@ export function readBody(
   });
 }
 
+/**
+ * The channel of each input from the private `x-shield-channels` header: one
+ * per input, comma separated. Without the header every input is
+ * `unspecified`. Scoring does not use channels yet; they are validated so
+ * that the API can send them before it does.
+ */
+export function parseChannels(
+  header: string | string[] | undefined,
+  count: number
+): ShieldChannel[] {
+  if (header === undefined) {
+    return new Array<ShieldChannel>(count).fill(DEFAULT_SHIELD_CHANNEL);
+  }
+  const values = typeof header === "string" ? header.split(",") : [];
+  if (values.length !== count || !values.every(isShieldChannel)) {
+    throw new RequestError(400, "invalid_channel");
+  }
+  return values;
+}
+
 export function parseRequest(
   value: unknown,
   maxBatch: number,
-  maxLength: number
-): { model: ShieldModel; input: string[] } {
+  maxLength: number,
+  channelsHeader?: string | string[]
+): { model: ShieldModel; input: string[]; channels: ShieldChannel[] } {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new RequestError(400, "invalid_request");
   }
@@ -98,5 +124,9 @@ export function parseRequest(
   ) {
     throw new RequestError(400, "invalid_input");
   }
-  return { model: item.model as ShieldModel, input: item.input };
+  return {
+    model: item.model as ShieldModel,
+    input: item.input,
+    channels: parseChannels(channelsHeader, item.input.length),
+  };
 }

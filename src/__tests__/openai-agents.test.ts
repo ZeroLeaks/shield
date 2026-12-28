@@ -219,7 +219,8 @@ describe("shieldInputGuardrail with the real SDK", () => {
     expect(result.finalOutput).toBe("Hello");
     expect(secondaryDetector).toHaveBeenCalledWith(
       INJECTION,
-      expect.objectContaining({ detected: true })
+      expect.objectContaining({ detected: true }),
+      { channel: "user" }
     );
   });
 

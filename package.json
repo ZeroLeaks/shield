@@ -1,6 +1,6 @@
 {
   "name": "@zeroleaks/shield",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Runtime security for LLM apps and agents: prompt injection detection for user input and tool results, and leak, credential, PII, and exfiltration checks on model output",
   "main": "dist/index.js",
   "module": "dist/index.mjs",
@@ -93,6 +93,7 @@
     "typecheck": "tsc --noEmit -p .",
     "prepublishOnly": "bun run typecheck && bun run test && bun run build && bun run test:package",
     "test:integration": "bunx vitest run --config vitest.integration.config.ts",
+    "test:tokenizers": "SHIELD_TOKENIZER_REQUIRED=1 bunx vitest run src/__tests__/special-tokens.test.ts",
     "benchmark": "bun run scripts/benchmark.ts",
     "serve": "bun run src/server/cli.ts"
   },

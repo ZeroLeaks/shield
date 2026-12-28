@@ -41,6 +41,10 @@ export interface ScanToolsResult {
   tools: ToolScanResult[];
 }
 
+/**
+ * Tool definitions are read as `mcp_description`, whatever shape they come
+ * in, unless `channel` says otherwise.
+ */
 export interface ScanToolsOptions extends DetectOptions {
   /** Descriptions longer than this are reported as `oversized_description`. Default 4000. */
   maxDescriptionLength?: number;
@@ -296,10 +300,14 @@ export async function scanToolsAsync(
     secondaryDetector: undefined,
     escalate: undefined,
   });
+  const slowOptions: ScanToolsOptions = {
+    ...options,
+    channel: options.channel ?? "mcp_description",
+  };
   for (const [index, scan] of scans.tools.entries()) {
     const text = toolText(tools[index]);
     if (text) {
-      const pending = slowDetection(text, scan.result, options);
+      const pending = slowDetection(text, scan.result, slowOptions);
       if (pending) {
         scan.result = await pending;
       }
