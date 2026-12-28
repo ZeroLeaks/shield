@@ -1,9 +1,10 @@
-import type { DetectResult } from "./detect";
+import type { DetectContext, DetectResult } from "./detect";
 
 /** A detector for `escalate` or `secondaryDetector`: a detection, or `null` when the input is clean. */
 export type AsyncDetector = (
   input: string,
-  result: DetectResult
+  result: DetectResult,
+  context?: DetectContext
 ) => Promise<DetectResult | null>;
 
 /**
@@ -20,7 +21,7 @@ export type AsyncDetector = (
  * ```
  */
 export function anyOf(...detectors: AsyncDetector[]): AsyncDetector {
-  return (input, result) =>
+  return (input, result, context) =>
     new Promise((resolve, reject) => {
       let pending = detectors.length;
       let settled = false;
@@ -29,7 +30,7 @@ export function anyOf(...detectors: AsyncDetector[]): AsyncDetector {
         return;
       }
       for (const detector of detectors) {
-        detector(input, result).then(
+        detector(input, result, context).then(
           (found) => {
             if (settled) {
               return;

@@ -1,4 +1,10 @@
-import type { DetectOptions, DetectResult } from "./detect";
+import {
+  DEFAULT_SHIELD_CHANNEL,
+  isShieldChannel,
+  SHIELD_CHANNELS,
+  type ShieldChannel,
+} from "./channels";
+import type { DetectContext, DetectOptions, DetectResult } from "./detect";
 import { ShieldError } from "./errors";
 import { isJsonObject as record } from "./type-guards";
 
@@ -17,6 +23,14 @@ export interface HostedRequestOptions {
   signal?: AbortSignal;
   /** Includes reading and validating the response. Default 30 seconds. */
   timeoutMs?: number;
+  /**
+   * Where the input reaches the model, such as `user` or `tool_result`.
+   * You assert it; Shield does not verify it, and a declared channel may
+   * relax or tighten detection. Never declare tool output a `document`.
+   * Default `unspecified`, which is never sent, so a bare `detect(text)`
+   * sends the same request as before channels existed.
+   */
+  channel?: ShieldChannel;
 }
 
 export interface HostedDetectOptions extends HostedRequestOptions {
@@ -51,6 +65,10 @@ export interface HostedDetectResult extends DetectResult {
     model_score: number;
     rules: boolean;
     coverage?: HostedCoverage;
+    /** The channel the server applied. Absent from servers without channel support. */
+    channel?: ShieldChannel;
+    /** The score threshold the server applied for `channel`. */
+    threshold?: number;
   };
 }
 
@@ -171,10 +189,29 @@ function parseCoverage(value: unknown): HostedCoverage | undefined {
   };
 }
 
+/** The channel and threshold the server states, checked against what was sent. */
+function parseChannel(
+  shield: Record<string, unknown>,
+  sent: ShieldChannel
+): { channel?: ShieldChannel; threshold?: number } {
+  const { channel, threshold } = shield;
+  if (channel === undefined && threshold === undefined) {
+    return {};
+  }
+  if (
+    !(isShieldChannel(channel) && probability(threshold)) ||
+    channel !== sent
+  ) {
+    throw invalidResponse();
+  }
+  return { channel, threshold };
+}
+
 function parseResult(
   value: unknown,
   model: ShieldModel,
-  requireFullCoverage: boolean
+  requireFullCoverage: boolean,
+  channel: ShieldChannel
 ): HostedDetectResult {
   if (
     !record(value) ||
@@ -201,9 +238,12 @@ function parseResult(
   ) {
     throw invalidResponse();
   }
+  const applied = parseChannel(shield, channel);
+  // Servers without channel support decide every input at 0.5.
+  const threshold = applied.threshold ?? 0.5;
   if (
-    flagged !== scores.prompt_injection >= 0.5 ||
-    (!flagged && (shield.rules || shield.model_score >= 0.5))
+    flagged !== scores.prompt_injection >= threshold ||
+    (!flagged && (shield.rules || shield.model_score >= threshold))
   ) {
     throw invalidResponse();
   }
@@ -231,6 +271,7 @@ function parseResult(
       model_score: shield.model_score,
       rules: shield.rules,
       ...(coverage ? { coverage } : {}),
+      ...applied,
     },
   };
 }
@@ -279,6 +320,18 @@ async function discardResponse(response: Response): Promise<void> {
   }
 }
 
+function validateChannel(channel: unknown): ShieldChannel {
+  if (channel === undefined) {
+    return DEFAULT_SHIELD_CHANNEL;
+  }
+  if (!isShieldChannel(channel)) {
+    throw configurationError(
+      `Shield channel must be one of: ${SHIELD_CHANNELS.join(", ")}.`
+    );
+  }
+  return channel;
+}
+
 function validateRequest(input: string, options: HostedRequestOptions): number {
   if (typeof input !== "string" || input.length === 0) {
     throw configurationError("Shield requires a nonempty string input.");
@@ -296,16 +349,103 @@ function validateRequest(input: string, options: HostedRequestOptions): number {
   return timeoutMs;
 }
 
-async function request(
-  input: string,
-  model: ShieldModel,
-  url: URL,
-  key: string | undefined,
-  fetcher: typeof globalThis.fetch,
-  options: HostedRequestOptions,
-  requireFullCoverage: boolean
-): Promise<HostedDetectResult> {
+/**
+ * Whether a server accepts `channel`. It becomes false only after a server
+ * answered a declared channel with a 400 naming `channel` as an
+ * `unsupported_parameter`, and the request without it returned a valid
+ * result.
+ */
+interface ChannelSupport {
+  supported: boolean;
+}
+
+interface HostedRequest {
+  input: string;
+  model: ShieldModel;
+  url: URL;
+  key: string | undefined;
+  fetcher: typeof globalThis.fetch;
+  options: HostedRequestOptions;
+  requireFullCoverage: boolean;
+  channels: ChannelSupport;
+}
+
+/**
+ * Whether a 400 says the server does not know the `channel` field. Only the
+ * dedicated code with `param: "channel"` counts: a generic `invalid_request`
+ * cannot tell an unknown field from any other bad input, and
+ * `invalid_channel` means the server knows channels and refused the value.
+ */
+async function rejectsChannelField(response: Response): Promise<boolean> {
+  if (response.status !== 400) {
+    return false;
+  }
+  try {
+    const body: unknown = await response.json();
+    const error = record(body) ? body.error : undefined;
+    return (
+      record(error) &&
+      error.code === "unsupported_parameter" &&
+      error.param === "channel"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Posts the moderation request, with `channel` unless it is `unspecified`
+ * or the server has refused channels, and returns the response with the
+ * channel the server decided for. `downgraded` is true when the server
+ * refused the field and the response is to the request without it.
+ */
+async function post(
+  call: HostedRequest,
+  channel: ShieldChannel,
+  signal: AbortSignal
+): Promise<{
+  response: Response;
+  applied: ShieldChannel;
+  downgraded: boolean;
+}> {
+  const { input, model, url, key, fetcher, channels } = call;
+  const send = (withChannel: boolean): Promise<Response> =>
+    fetcher(url.href, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(key ? { Authorization: `Bearer ${key}` } : {}),
+      },
+      body: JSON.stringify(
+        withChannel ? { model, input, channel } : { model, input }
+      ),
+      signal,
+      redirect: "manual",
+      credentials: "omit",
+    });
+  // `unspecified` is the server's default, so it is never sent.
+  const declared = channel !== DEFAULT_SHIELD_CHANNEL && channels.supported;
+  const response = await send(declared);
+  const applied = declared ? channel : DEFAULT_SHIELD_CHANNEL;
+  if (!(declared && response.status === 400)) {
+    return { response, applied, downgraded: false };
+  }
+  // Read a copy so that any other 400 propagates unchanged.
+  if (!(await rejectsChannelField(response.clone()))) {
+    return { response, applied, downgraded: false };
+  }
+  discardResponse(response);
+  return {
+    response: await send(false),
+    applied: DEFAULT_SHIELD_CHANNEL,
+    downgraded: true,
+  };
+}
+
+async function request(call: HostedRequest): Promise<HostedDetectResult> {
+  const { input, model, options } = call;
   const timeoutMs = validateRequest(input, options);
+  const channel = validateChannel(options.channel);
   const controller = new AbortController();
   const abort = (): void => controller.abort();
   let timedOut = false;
@@ -325,17 +465,11 @@ async function request(
         "SHIELD_ABORTED"
       );
     }
-    const response = await fetcher(url.href, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(key ? { Authorization: `Bearer ${key}` } : {}),
-      },
-      body: JSON.stringify({ model, input }),
-      signal: controller.signal,
-      redirect: "manual",
-      credentials: "omit",
-    });
+    const { response, applied, downgraded } = await post(
+      call,
+      channel,
+      controller.signal
+    );
     if (!response.ok) {
       discardResponse(response);
       throw httpError(response.status);
@@ -352,7 +486,12 @@ async function request(
         "SHIELD_ABORTED"
       );
     }
-    return parseResult(data, model, requireFullCoverage);
+    const result = parseResult(data, model, call.requireFullCoverage, applied);
+    // Stop sending channels only once the request without one succeeded.
+    if (downgraded) {
+      call.channels.supported = false;
+    }
+    return result;
   } catch (error) {
     if (controller.signal.aborted) {
       throw new ShieldAPIError(
@@ -392,29 +531,46 @@ export function createHostedDetector(
   if (typeof fetcher !== "function") {
     throw configurationError("Shield requires a fetch implementation.");
   }
+  validateChannel(options.channel);
+  const channels: ChannelSupport = { supported: true };
   const detect = (
     input: string,
     overrides: HostedRequestOptions = {}
   ): Promise<HostedDetectResult> =>
-    request(
+    request({
       input,
       model,
       url,
       key,
       fetcher,
-      {
+      options: {
         signal: overrides.signal ?? options.signal,
         timeoutMs: overrides.timeoutMs ?? options.timeoutMs,
+        channel: overrides.channel ?? options.channel,
       },
-      options.requireFullCoverage ?? false
-    );
+      requireFullCoverage: options.requireFullCoverage ?? false,
+      channels,
+    });
+  // A wrapper that does not know the call site passes `unspecified`, which
+  // leaves the detector's own `channel` option in force.
+  const fromContext = (
+    context: DetectContext | undefined
+  ): HostedRequestOptions =>
+    context && context.channel !== DEFAULT_SHIELD_CHANNEL
+      ? { channel: context.channel }
+      : {};
   return {
     model,
     detect,
     options: (): DetectOptions => ({
       classifier: false,
-      secondaryDetector: (input) => detect(input),
-      escalate: { minScore: 0, detector: (input) => detect(input) },
+      secondaryDetector: (input, _result, context) =>
+        detect(input, fromContext(context)),
+      escalate: {
+        minScore: 0,
+        detector: (input, _result, context) =>
+          detect(input, fromContext(context)),
+      },
     }),
   };
 }

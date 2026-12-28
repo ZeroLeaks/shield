@@ -223,88 +223,88 @@ try {
     );
   }
   const tarball = join(temporary, artifact.filename);
-  const noSdk = await consumer("no-sdk", tarball);
-  const names = [
-    "@zeroleaks/shield",
-    "@zeroleaks/shield/local",
-    "@zeroleaks/shield/ai-sdk",
-  ];
-  await run(
-    "node",
-    [
-      "--input-type=module",
-      "--eval",
-      `
-    import assert from 'node:assert/strict';
-    for (const name of ${JSON.stringify(names)}) await import(name);
-    await assert.rejects(import('ai'), { code: 'ERR_MODULE_NOT_FOUND' });
-  `,
-    ],
-    noSdk
-  );
-  await run(
-    "node",
-    ["--eval", `for (const name of ${JSON.stringify(names)}) require(name);`],
-    noSdk
-  );
-  console.info(
-    "Package root and middleware import without AI SDK or provider peers (ESM and CommonJS)."
-  );
+  const verifyNoSdk = async (): Promise<void> => {
+    const noSdk = await consumer("no-sdk", tarball);
+    const names = [
+      "@zeroleaks/shield",
+      "@zeroleaks/shield/local",
+      "@zeroleaks/shield/ai-sdk",
+    ];
+    await Promise.all([
+      run(
+        "node",
+        [
+          "--input-type=module",
+          "--eval",
+          `
+      import assert from 'node:assert/strict';
+      for (const name of ${JSON.stringify(names)}) await import(name);
+      await assert.rejects(import('ai'), { code: 'ERR_MODULE_NOT_FOUND' });
+    `,
+        ],
+        noSdk
+      ),
+      run(
+        "node",
+        [
+          "--eval",
+          `for (const name of ${JSON.stringify(names)}) require(name);`,
+        ],
+        noSdk
+      ),
+    ]);
+    console.info(
+      "Package root and middleware import without AI SDK or provider peers (ESM and CommonJS)."
+    );
 
-  const bin = join(noSdk, "node_modules", ".bin", "zeroleaks-shield");
-  assert.equal((await run(bin, ["--version"], noSdk)).trim(), manifest.version);
-  await writeFile(join(noSdk, "mcp-server.mjs"), mcpServer);
-  await run(
-    "node",
-    [
-      "--input-type=module",
-      "--eval",
-      "import assert from 'node:assert/strict'; await assert.rejects(import('@modelcontextprotocol/sdk/client/index.js'), { code: 'ERR_MODULE_NOT_FOUND' });",
-    ],
-    noSdk
-  );
-  const request = (id: number, method: string, params?: unknown): string =>
-    `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
-  const answers = await proxySession(
-    noSdk,
-    ["mcp-proxy", "--", "node", "mcp-server.mjs"],
-    request(1, "initialize", {
-      protocolVersion: "2025-06-18",
-      capabilities: {},
-      clientInfo: { name: "verify-package", version: "1.0.0" },
-    }) +
-      request(2, "tools/list") +
-      request(3, "tools/call", { name: "echo", arguments: {} }) +
-      request(4, "tools/call", { name: "add", arguments: {} })
-  );
-  const answer = (id: number): Record<string, unknown> => {
-    const found = answers.find((message) => message.id === id);
-    assert.ok(found, `request ${id} was not answered`);
-    return found.result as Record<string, unknown>;
+    const bin = join(noSdk, "node_modules", ".bin", "zeroleaks-shield");
+    await writeFile(join(noSdk, "mcp-server.mjs"), mcpServer);
+    const [versionOut] = await Promise.all([
+      run(bin, ["--version"], noSdk),
+      run(
+        "node",
+        [
+          "--input-type=module",
+          "--eval",
+          "import assert from 'node:assert/strict'; await assert.rejects(import('@modelcontextprotocol/sdk/client/index.js'), { code: 'ERR_MODULE_NOT_FOUND' });",
+        ],
+        noSdk
+      ),
+    ]);
+    assert.equal(versionOut.trim(), manifest.version);
+    const request = (id: number, method: string, params?: unknown): string =>
+      `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
+    const answers = await proxySession(
+      noSdk,
+      ["mcp-proxy", "--", "node", "mcp-server.mjs"],
+      request(1, "initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "verify-package", version: "1.0.0" },
+      }) +
+        request(2, "tools/list") +
+        request(3, "tools/call", { name: "echo", arguments: {} }) +
+        request(4, "tools/call", { name: "add", arguments: {} })
+    );
+    const answer = (id: number): Record<string, unknown> => {
+      const found = answers.find((message) => message.id === id);
+      assert.ok(found, `request ${id} was not answered`);
+      return found.result as Record<string, unknown>;
+    };
+    assert.deepEqual(
+      (answer(2).tools as { name: string }[]).map((tool) => tool.name),
+      ["echo"]
+    );
+    assert.equal(answer(3).isError, undefined);
+    assert.equal(answer(4).isError, true);
+    console.info(
+      "The zeroleaks-shield bin runs an MCP proxy session from the packed package with no MCP SDK installed."
+    );
   };
-  assert.deepEqual(
-    (answer(2).tools as { name: string }[]).map((tool) => tool.name),
-    ["echo"]
-  );
-  assert.equal(answer(3).isError, undefined);
-  assert.equal(answer(4).isError, true);
-  console.info(
-    "The zeroleaks-shield bin runs an MCP proxy session from the packed package with no MCP SDK installed."
-  );
 
-  for (const sdk of ["5.0.267", "6.0.292", "7.0.127"]) {
+  const verifyAiSdk = async (sdk: string): Promise<void> => {
     const major = sdk.split(".")[0];
     const cwd = await consumer(`ai-${major}`, tarball, sdk);
-    await writeFile(join(cwd, "runtime.mjs"), runtime);
-    console.info((await run("node", ["runtime.mjs", major ?? ""], cwd)).trim());
-    await run(
-      "node",
-      [
-        "--eval",
-        "const {shieldCheck} = require('@zeroleaks/shield/ai-sdk/tools'); shieldCheck().execute({text:'Hello.'}, {}).then(r => { if(r.engine !== 'local') throw new Error('Wrong detector'); });",
-      ],
-      cwd
-    );
     const types = `import { generateText, streamText, type Tool } from 'ai';
 import { MockLanguageModelV${Number(major) - 3} } from 'ai/test';
 import { shieldCheck, type ShieldCheckInput, type ShieldCheckResult } from '@zeroleaks/shield/ai-sdk/tools';
@@ -314,51 +314,82 @@ export const generated = generateText({ model, tools: { shieldCheck: check }, pr
 export const streamed = streamText({ model, tools: { shieldCheck: check }, prompt: 'Inspect text.' });
 export const inspect = () => shieldCheck().execute({text: 'Hello.', source: 'document'}, {});
 `;
-    await writeFile(join(cwd, "consumer.mts"), types);
-    await writeFile(join(cwd, "consumer.cts"), types);
+    const writes: Promise<void>[] = [
+      writeFile(join(cwd, "runtime.mjs"), runtime),
+      writeFile(join(cwd, "consumer.mts"), types),
+      writeFile(join(cwd, "consumer.cts"), types),
+    ];
     const typeFiles = ["consumer.mts", "consumer.cts"];
     if (major === "7") {
-      await writeFile(
-        join(cwd, "registry-example.mts"),
-        shieldRegistryEntry.codeExample
+      writes.push(
+        writeFile(
+          join(cwd, "registry-example.mts"),
+          shieldRegistryEntry.codeExample
+        ),
+        writeFile(
+          join(cwd, "registry-example.mjs"),
+          shieldRegistryEntry.codeExample
+        ),
+        writeFile(join(cwd, "gateway-fixture.mjs"), fixture)
       );
-      await writeFile(
-        join(cwd, "registry-example.mjs"),
-        shieldRegistryEntry.codeExample
-      );
-      await writeFile(join(cwd, "gateway-fixture.mjs"), fixture);
       typeFiles.push("registry-example.mts");
-      const output = await run(
+    }
+    await Promise.all(writes);
+
+    const checks: Promise<unknown>[] = [
+      run("node", ["runtime.mjs", major ?? ""], cwd).then((out) =>
+        console.info(out.trim())
+      ),
+      run(
         "node",
-        ["--import", "./gateway-fixture.mjs", "registry-example.mjs"],
+        [
+          "--eval",
+          "const {shieldCheck} = require('@zeroleaks/shield/ai-sdk/tools'); shieldCheck().execute({text:'Hello.'}, {}).then(r => { if(r.engine !== 'local') throw new Error('Wrong detector'); });",
+        ],
         cwd
-      );
-      assert.equal(output.trim(), "Support opens at nine on Monday.");
-      console.info(
-        "Exact registry example passed against a mocked AI Gateway with two model steps."
+      ),
+      run(
+        "node",
+        [
+          join(directory, "node_modules/typescript/bin/tsc"),
+          "--noEmit",
+          "--strict",
+          "--skipLibCheck",
+          "--target",
+          "ES2022",
+          "--module",
+          "NodeNext",
+          "--moduleResolution",
+          "NodeNext",
+          ...typeFiles,
+        ],
+        cwd
+      ),
+    ];
+    if (major === "7") {
+      checks.push(
+        run(
+          "node",
+          ["--import", "./gateway-fixture.mjs", "registry-example.mjs"],
+          cwd
+        ).then((output) => {
+          assert.equal(output.trim(), "Support opens at nine on Monday.");
+          console.info(
+            "Exact registry example passed against a mocked AI Gateway with two model steps."
+          );
+        })
       );
     }
-    await run(
-      "node",
-      [
-        join(directory, "node_modules/typescript/bin/tsc"),
-        "--noEmit",
-        "--strict",
-        "--skipLibCheck",
-        "--target",
-        "ES2022",
-        "--module",
-        "NodeNext",
-        "--moduleResolution",
-        "NodeNext",
-        ...typeFiles,
-      ],
-      cwd
-    );
+    await Promise.all(checks);
     console.info(
       `AI SDK ${sdk}: strict ESM and CommonJS consumer types passed.`
     );
-  }
+  };
+
+  await Promise.all([
+    verifyNoSdk(),
+    ...["5.0.267", "6.0.292", "7.0.127"].map((sdk) => verifyAiSdk(sdk)),
+  ]);
   console.info(
     `Shield ${manifest.version} package and registry example verified.`
   );

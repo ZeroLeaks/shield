@@ -1131,7 +1131,8 @@ describe("detection cache", () => {
     expect((error as InjectionDetectedError).categories).toEqual(["escalated"]);
     expect(detector).toHaveBeenCalledWith(
       "What's the weather in Paris?",
-      expect.objectContaining({ detected: false })
+      expect.objectContaining({ detected: false }),
+      { channel: "user" }
     );
     expect(mock.chat.completions.create).not.toHaveBeenCalled();
   });
@@ -2062,7 +2063,8 @@ describe("parallel detection", () => {
     expect(await settlesNow(reply)).toBe(false);
     expect(slow.detector).toHaveBeenCalledWith(
       QUESTION,
-      expect.objectContaining({ detected: false })
+      expect.objectContaining({ detected: false }),
+      { channel: "user" }
     );
     slow.clean();
     expect(await reply).toEqual(textReply(REPLY));

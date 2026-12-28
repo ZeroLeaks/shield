@@ -4,6 +4,7 @@
  * credentials, exfiltration links, and canaries.
  */
 
+import type { ShieldChannel } from "../channels";
 import {
   type DetectOptions,
   type DetectResult,
@@ -46,13 +47,18 @@ export interface ShieldProviderOptions {
   /** System prompt for sanitization. When omitted, derived from the request's system prompt. */
   systemPrompt?: string;
   harden?: HardenOptions | false;
-  /** Injection detection on user messages. `false` turns it off. */
+  /**
+   * Injection detection on user messages. `false` turns it off. Its
+   * `channel` defaults to `user`.
+   */
   detect?: DetectOptions | false;
   /**
    * Injection detection on tool results and retrieved documents, the main
    * channel for indirect injection. Default on, with the `detect` options.
    * Pass options to use different ones, or `false` to turn it off;
-   * `detect: false` does not turn it off.
+   * `detect: false` does not turn it off. Its `channel` defaults to
+   * `tool_result`, also when it reuses the `detect` options. Never declare
+   * tool output a `document`.
    */
   scanToolResults?: boolean | DetectOptions;
   /**
@@ -161,11 +167,14 @@ export interface InputGuard {
    * Like `check`, but returns the result instead of throwing, whatever
    * `onDetection` is. An injection is still reported to
    * `onInjectionDetected`. `undefined` when `text` is empty or detection is
-   * off for `source`.
+   * off for `source`. `channel` replaces every other channel, including
+   * one the caller set in the options, so a wrapper passing it must resolve
+   * the caller's channel first.
    */
   inspect(
     text: string,
-    source: InjectionSource
+    source: InjectionSource,
+    channel?: ShieldChannel
   ): Promise<DetectResult | undefined>;
   /** The checks of one request. Never share a scope between requests. */
   begin(): InputScope;
@@ -230,9 +239,23 @@ function toolDetectOptions(
     return null;
   }
   if (typeof scanToolResults === "object") {
-    return scanToolResults;
+    return {
+      ...scanToolResults,
+      channel: scanToolResults.channel ?? "tool_result",
+    };
   }
-  return options.detect || {};
+  // The user-message options' channel describes user messages, not tool output.
+  return { ...(options.detect || {}), channel: "tool_result" };
+}
+
+function userDetectOptions(
+  options: ShieldProviderOptions
+): DetectOptions | null {
+  if (options.detect === false) {
+    return null;
+  }
+  const detectOptions = options.detect || {};
+  return { ...detectOptions, channel: detectOptions.channel ?? "user" };
 }
 
 /**
@@ -241,7 +264,7 @@ function toolDetectOptions(
  * Results a `secondaryDetector` or `escalate` detector could change are not.
  */
 function createInputGuard(options: ShieldProviderOptions): InputGuard {
-  const byUser = options.detect === false ? null : options.detect || {};
+  const byUser = userDetectOptions(options);
   const byTool = toolDetectOptions(options);
   const cache = createLru<DetectResult>(CACHE_ENTRIES);
   const optionsFor = (source: InjectionSource) =>
@@ -287,9 +310,12 @@ function createInputGuard(options: ShieldProviderOptions): InputGuard {
 
   const run = async (
     text: string,
-    source: InjectionSource
+    source: InjectionSource,
+    channel?: ShieldChannel
   ): Promise<DetectResult | undefined> => {
-    const detectOptions = optionsFor(source);
+    const sourceOptions = optionsFor(source);
+    const detectOptions =
+      sourceOptions && channel ? { ...sourceOptions, channel } : sourceOptions;
     if (!(detectOptions && text)) {
       return;
     }
@@ -387,8 +413,8 @@ function createInputGuard(options: ShieldProviderOptions): InputGuard {
         report(detectSync(text, source, detectOptions), source);
       }
     },
-    async inspect(text, source) {
-      const result = await run(text, source);
+    async inspect(text, source, channel) {
+      const result = await run(text, source, channel);
       if (result?.detected) {
         options.onInjectionDetected?.(result, source);
       }

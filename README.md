@@ -38,11 +38,11 @@ if (result.detected) {
 | Model | Access |
 |---|---|
 | `shield` (default) | Free, with a dashboard key and research consent |
-| `shield-base` | Paid plan or pay as you go |
-| `shield-large` | Paid plan or pay as you go |
-| `shield-tiered` | Paid plan or pay as you go |
+| `shield-base` | A plan that includes it |
+| `shield-large` | A plan that includes it |
+| `shield-tiered` | A plan that includes it |
 
-Choose a model with `detect(text, { model: "shield-large" })`. Free access requires the dashboard research consent flow. Requests from paid plans are excluded from research retention, including when they select `shield`, and so are pay-as-you-go requests to the paid models.
+Choose a model with `detect(text, { model: "shield-large" })`. Free access requires the dashboard research consent flow. Requests from accounts with a plan are excluded from research retention, including when they select `shield`. See [models and plans](https://zeroleaks.ai/docs/shield-api/models-and-plans).
 
 ## Protect a model call
 

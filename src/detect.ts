@@ -1,5 +1,6 @@
 const RISK_RANK = { none: 0, low: 1, medium: 2, high: 3, critical: 4 } as const;
 
+import { DEFAULT_SHIELD_CHANNEL, type ShieldChannel } from "./channels";
 import { classifierThresholds, classify } from "./classifier";
 import { decodePayloads } from "./decode";
 import { htmlText, looksLikeHtml } from "./html";
@@ -34,6 +35,12 @@ export interface DetectResult {
   score?: number;
 }
 
+/** What `secondaryDetector` and `escalate` are told about the input. */
+export interface DetectContext {
+  /** Where the input reaches the model: `DetectOptions.channel`, or `unspecified`. */
+  channel: ShieldChannel;
+}
+
 export interface DetectOptions {
   threshold?: "low" | "medium" | "high" | "critical";
   /** Normalization profile applied before detection. Enabled by default. */
@@ -53,10 +60,19 @@ export interface DetectOptions {
   excludePatterns?: string[];
   /** Phrases (case-insensitive) removed from the input before scanning, so they can't trigger a finding. The rest of the input is still scanned. */
   allowPhrases?: string[];
-  /** Optional async verifier. When detection fires, called with (input, result). Return `{ detected: false }` to override (e.g. LLM verification). Return `null` to keep original. */
+  /**
+   * Where `input` reaches the model, passed to `secondaryDetector` and
+   * `escalate` (and from there to the hosted API). Rules and the built-in
+   * classifier ignore it. The provider wrappers set it for each call site:
+   * `user` for user messages, `tool_result` for tool results, and
+   * `mcp_description` for tool definitions. Default `unspecified`.
+   */
+  channel?: ShieldChannel;
+  /** Optional async verifier. When detection fires, called with (input, result, context). Return `{ detected: false }` to override (e.g. LLM verification). Return `null` to keep original. */
   secondaryDetector?: (
     input: string,
-    result: DetectResult
+    result: DetectResult,
+    context?: DetectContext
   ) => Promise<DetectResult | null>;
   /**
    * A slower detector, such as a transformer model or an LLM call, for input
@@ -70,7 +86,8 @@ export interface DetectOptions {
     minScore?: number;
     detector: (
       input: string,
-      result: DetectResult
+      result: DetectResult,
+      context?: DetectContext
     ) => Promise<DetectResult | null>;
   };
   maxInputLength?: number;
@@ -723,13 +740,16 @@ export function slowDetection(
   result: DetectResult,
   options: DetectOptions
 ): Promise<DetectResult> | undefined {
+  const context: DetectContext = {
+    channel: options.channel ?? DEFAULT_SHIELD_CHANNEL,
+  };
   if (result.detected) {
     const verify = options.secondaryDetector;
-    return verify ? orElse(verify(input, result), result) : undefined;
+    return verify ? orElse(verify(input, result, context), result) : undefined;
   }
   const escalate = options.escalate;
   if (escalate && (result.score ?? 0) >= (escalate.minScore ?? 0.15)) {
-    return orElse(escalate.detector(input, result), result);
+    return orElse(escalate.detector(input, result, context), result);
   }
 }
 

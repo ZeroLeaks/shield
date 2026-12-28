@@ -292,7 +292,8 @@ export function createShieldServer(
       const parsed = parseRequest(
         value,
         options.maxBatchSize ?? 32,
-        options.maxInputLength ?? 200_000
+        options.maxInputLength ?? 200_000,
+        request.headers["x-shield-channels"]
       );
       const spanMethod = requestedSpans(request, options);
       if (!healthy()) {

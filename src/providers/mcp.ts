@@ -5,6 +5,7 @@
  * with a tool policy, each tool call is checked against it first.
  */
 
+import type { ShieldChannel } from "../channels";
 import { type DetectResult, RISK_ORDER } from "../detect";
 import {
   InjectionDetectedError,
@@ -183,10 +184,30 @@ function toolScanOptions(options: ShieldMcpOptions): ScanToolsOptions | null {
   if (options.scanTools) {
     return options.scanTools;
   }
-  if (typeof options.scanToolResults === "object") {
-    return options.scanToolResults;
-  }
-  return options.detect || {};
+  // Borrowed options keep their detectors but not their channel: a tool
+  // list is read as `mcp_description`.
+  const borrowed =
+    typeof options.scanToolResults === "object"
+      ? options.scanToolResults
+      : options.detect || {};
+  const { channel: _channel, ...rest } = borrowed;
+  return rest;
+}
+
+/**
+ * The channel a method's results are checked with: the `scanToolResults`
+ * channel the caller set, else the method's own. A `detect` channel
+ * describes user messages and never applies here.
+ */
+function resultChannel(
+  options: ShieldMcpOptions,
+  methodDefault: ShieldChannel
+): ShieldChannel {
+  const explicit =
+    typeof options.scanToolResults === "object"
+      ? options.scanToolResults.channel
+      : undefined;
+  return explicit ?? methodDefault;
 }
 
 type Method = (...args: unknown[]) => Promise<unknown>;
@@ -273,9 +294,12 @@ export function shieldMcpClient<
   /** Detection's result for the text of a result, reported to `onInjectionDetected`; `undefined` when tool results aren't checked. */
   const inspect = async (
     result: unknown,
-    textOf: (result: unknown) => string
+    textOf: (result: unknown) => string,
+    channel: ShieldChannel
   ): Promise<DetectResult | undefined> =>
-    input.tool ? await input.inspect(textOf(result), "tool") : undefined;
+    input.tool
+      ? await input.inspect(textOf(result), "tool", channel)
+      : undefined;
 
   const throwIfBlocking = (detection: DetectResult | undefined): void => {
     if (detection?.detected && blocking) {
@@ -292,11 +316,12 @@ export function shieldMcpClient<
     (
       method: Method,
       textOf: (result: unknown) => string,
-      source: string
+      source: string,
+      channel: ShieldChannel
     ): Method =>
     async (...args) => {
       const result = await method(...args);
-      const detection = await inspect(result, textOf);
+      const detection = await inspect(result, textOf, channel);
       if (detection?.detected) {
         policy?.recordUntrusted(source);
       }
@@ -371,7 +396,11 @@ export function shieldMcpClient<
       }
     }
     const result = await client.callTool(...args);
-    const detection = await inspect(result, toolResultText);
+    const detection = await inspect(
+      result,
+      toolResultText,
+      resultChannel(options, "tool_result")
+    );
     policy?.recordResult(name, { flagged: Boolean(detection?.detected) });
     throwIfBlocking(detection);
     return result;
@@ -383,12 +412,15 @@ export function shieldMcpClient<
     readResource: checked(
       async (...args) => await client.readResource(...args),
       resourcesText,
-      "readResource"
+      "readResource",
+      resultChannel(options, "tool_result")
     ),
     getPrompt: checked(
       async (...args) => await client.getPrompt(...args),
       promptText,
-      "getPrompt"
+      "getPrompt",
+      // A server's prompt template has no channel of its own yet.
+      resultChannel(options, "unspecified")
     ),
   });
 }
