@@ -3,6 +3,8 @@
  * ships in the SDK, which has no runtime dependencies.
  */
 
+import { CONNECTION_ID } from "./receipt";
+
 export type OnDetection = "block" | "warn";
 export type OnFlaggedTools = "drop" | "throw" | "warn";
 
@@ -14,6 +16,8 @@ export interface ProxyArgs {
   policyFile?: string;
   pinsFile?: string;
   logFile?: string;
+  reportKey?: string;
+  reportId?: string;
   onDetection: OnDetection;
   onFlaggedTools: OnFlaggedTools;
 }
@@ -28,7 +32,7 @@ export const USAGE = `Usage: zeroleaks-shield mcp-proxy [options] -- <server com
 
 Runs a stdio MCP server behind Shield. Point your MCP host at this command
 instead of the server: tool lists, tool calls, tool results, resources, and
-prompts are checked in this process, with no network calls and no API key.
+prompts are checked locally. Reporting is off by default.
 
 Options:
   --policy <file>             JSON tool policy: allow and deny lists, per-tool
@@ -37,6 +41,9 @@ Options:
                               tool whose definition changes is flagged
   --log <file>                Append one JSON line per decision. Names and
                               reasons only, never arguments or results
+  --report-key <file>         Private key from mcp-link. Requires --report-id
+  --report-id <id>            Send signed tool decision counts to Platform.
+                              Requires --report-key and --policy
   --on-detection <mode>       block (default) or warn: what happens to a tool
                               result, resource, or prompt with an injection
   --on-flagged-tools <mode>   drop (default), throw, or warn: what happens to
@@ -56,6 +63,8 @@ const VALUE_FLAGS = new Set([
   "--policy",
   "--pins",
   "--log",
+  "--report-key",
+  "--report-id",
   "--on-detection",
   "--on-flagged-tools",
 ]);
@@ -85,6 +94,12 @@ function assign(args: ProxyArgs, flag: string, value: string): string | null {
     return `${flag} needs a value`;
   }
   switch (flag) {
+    case "--report-key":
+      args.reportKey = value;
+      return null;
+    case "--report-id":
+      args.reportId = value;
+      return null;
     case "--policy":
       args.policyFile = value;
       return null;
@@ -174,6 +189,25 @@ export function parseProxyArgs(argv: readonly string[]): ParsedArgs {
   const [command, ...commandArgs] = argv.slice(separator + 1);
   if (!command) {
     return fail('missing the server command after "--"');
+  }
+  if (args.reportKey || args.reportId) {
+    if (
+      !(
+        args.reportKey &&
+        args.reportId &&
+        CONNECTION_ID.test(args.reportId) &&
+        args.policyFile
+      )
+    ) {
+      return fail(
+        "Reporting needs --policy, --report-key and a valid --report-id."
+      );
+    }
+    if (args.onDetection !== "block" || args.onFlaggedTools === "warn") {
+      return fail(
+        "Reporting requires blocking mode for detections and flagged tools."
+      );
+    }
   }
   args.command = command;
   args.commandArgs = commandArgs;

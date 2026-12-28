@@ -222,6 +222,63 @@ async function waitUntilGone(pid: number): Promise<boolean> {
 }
 
 describe("zeroleaks-shield mcp-proxy over stdio", { timeout: TIMEOUT }, () => {
+  it("links a private proxy key and sends only signed tool counts over the intercepted transport", async () => {
+    const key = file("key");
+    const policy = file("policy.json");
+    const output = file("receipt.json");
+    const transport = file("intercept.cjs");
+    writeFileSync(policy, JSON.stringify({ rules: { echo: { maxCalls: 1 } } }));
+    writeFileSync(
+      transport,
+      `globalThis.fetch = async (target, init) => {
+      if (target !== "https://zeroleaks.ai/api/v1/shield/receipts") throw Error("unexpected target");
+      require("node:fs").writeFileSync(${JSON.stringify(output)}, init.body);
+      return new Response(null, { status: 204 });
+    };`
+    );
+    const link = raw([cli, "mcp-link", "scan", policy, key, "echo"]);
+    expect((await link.exited).code).toBe(0);
+    const descriptor = JSON.parse(link.stdout());
+    const proxy = raw([
+      "--require",
+      transport,
+      ...proxyArgs([
+        "--policy",
+        policy,
+        "--report-key",
+        key,
+        "--report-id",
+        "a".repeat(32),
+      ]),
+    ]);
+    proxy.send(INITIALIZE);
+    await proxy.answer(0);
+    proxy.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    for (const id of [1, 2]) {
+      proxy.send({
+        id,
+        jsonrpc: "2.0",
+        method: "tools/call",
+        params: { name: "echo", arguments: { text: "fixture-secret-text" } },
+      });
+      const reply = await proxy.answer(id);
+      expect(Boolean(reply.result.isError)).toBe(id === 2);
+    }
+    proxy.child.stdin?.end();
+    expect((await proxy.exited).code).toBe(0);
+    const receipt = readFileSync(output, "utf8");
+    expect(receipt).not.toContain("fixture-secret-text");
+    expect(receipt).not.toContain("echo");
+    expect(JSON.parse(receipt)).toMatchObject({
+      scanId: "scan",
+      publicKey: descriptor.publicKey,
+      policySha256: descriptor.policySha256,
+      counts: [
+        { toolSha256: descriptor.toolHashes[0], refused: 1, forwarded: 1 },
+      ],
+    });
+  });
+
   it("checks a real MCP session and logs each decision without its content", async () => {
     const calls = file("calls.jsonl");
     const log = file("decisions.jsonl");
