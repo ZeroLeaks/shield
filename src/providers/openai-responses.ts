@@ -5,14 +5,40 @@
  */
 
 import { type HardenOptions, harden } from "../harden";
+import { isRecord } from "../type-guards";
 import {
   callProvider,
-  type InputScope,
+  jsonText,
   type OutputGuard,
   type Shield,
   type ShieldProviderOptions,
   whenSettled,
 } from "./guard";
+import {
+  assistantTurn,
+  collectParts,
+  fieldPart,
+  fileUnit,
+  latestTurnStart,
+  REDACTED,
+  requestSignal,
+  type ScanPart,
+  type ScanUnit,
+  type Slots,
+  slots,
+  stringPart,
+  systemUnit,
+  type TurnRole,
+  userTurn,
+} from "./input-scan";
+import {
+  dataUrlText,
+  fileText,
+  joined,
+  list,
+  resourceText,
+  str,
+} from "./shared";
 import { chunkString, isAsyncIterable } from "./streaming";
 
 interface Part {
@@ -85,6 +111,25 @@ const TOOL_OUTPUT_TYPES = new Set([
   "apply_patch_call_output",
 ]);
 
+/** Tool calls the model made. An assistant message before one is a preamble. */
+const TOOL_CALL_TYPES = new Set([
+  "function_call",
+  "custom_tool_call",
+  "computer_call",
+  "local_shell_call",
+  "shell_call",
+  "apply_patch_call",
+  "tool_search_call",
+  "multi_agent_call",
+  "program",
+  "web_search_call",
+  "file_search_call",
+  "code_interpreter_call",
+  "image_generation_call",
+  "mcp_call",
+  "mcp_approval_request",
+]);
+
 function isMessage(item: InputItem): boolean {
   return (
     typeof item.role === "string" &&
@@ -114,28 +159,207 @@ function inputText(content: unknown): string {
     .join(" ");
 }
 
+const isInputText = (part: unknown): boolean =>
+  isRecord(part) && part.type === "input_text";
+
+type FilePlace = Pick<ScanUnit, "index" | "toolName" | "commit" | "history"> & {
+  kind?: "document" | "tool_result";
+};
+
+function inputFile(
+  part: Record<string, unknown>,
+  replace: () => void,
+  where: FilePlace
+): ScanUnit[] {
+  const filename = str(part.filename);
+  const url = str(part.file_url);
+  return fileUnit(
+    fileText(part.file_data, undefined, filename) || dataUrlText(url, filename),
+    { fileId: str(part.file_id), url, filename, part },
+    replace,
+    { ...where, partType: "input_file" }
+  );
+}
+
+function fileUnits(content: Slots<unknown>, where: FilePlace): ScanUnit[] {
+  return content
+    .value()
+    .flatMap((part, i) =>
+      isRecord(part) && part.type === "input_file"
+        ? inputFile(
+            part,
+            () => content.set(i, { type: "input_text", text: REDACTED }),
+            where
+          )
+        : []
+    );
+}
+
 /** Text of a tool output: a string, or its text, stdout, and stderr parts. */
-function toolOutputText(item: InputItem): string {
+function toolOutputUnits(
+  item: InputItem,
+  index: number,
+  toolName: string | undefined
+): ScanUnit[] {
+  // The server produced `mcp_call` items itself, so they are never rewritten.
+  const where = {
+    index,
+    toolName,
+    history: item.type !== "mcp_call",
+  };
+  const unit = { ...where, source: "tool", kind: "tool_result" } as const;
   const { output } = item;
   if (typeof output === "string") {
-    return output;
+    return [
+      {
+        ...unit,
+        parts: stringPart(
+          output,
+          (text) => {
+            item.output = text;
+          },
+          item,
+          item.type
+        ),
+      },
+    ];
   }
   if (!Array.isArray(output)) {
-    return "";
+    return [];
   }
-  const texts: string[] = [];
-  for (const part of output) {
-    if (!part || typeof part !== "object") {
-      continue;
-    }
-    const { text, stdout, stderr } = part as Record<string, unknown>;
-    for (const value of [text, stdout, stderr]) {
-      if (typeof value === "string" && value) {
-        texts.push(value);
+  const content = slots<unknown>(output);
+  const commit = (): void => {
+    item.output = content.value();
+  };
+  const parts: ScanPart[] = [];
+  for (const i of output.keys()) {
+    for (const field of ["text", "stdout", "stderr"]) {
+      const part = fieldPart(content, i, field);
+      if (part) {
+        parts.push({ ...part, partType: part.partType ?? item.type });
       }
     }
   }
-  return texts.join("\n");
+  return [
+    { ...unit, parts, commit },
+    ...fileUnits(content, { ...where, commit, kind: "tool_result" }),
+  ];
+}
+
+/** Text of one MCP content block. Other shapes are read as JSON. */
+function mcpBlockText(block: unknown): string {
+  if (!isRecord(block)) {
+    return jsonText(block);
+  }
+  switch (block.type) {
+    case "text":
+      return typeof block.text === "string" ? block.text : jsonText(block);
+    case "image":
+    case "audio":
+      return "";
+    case "resource":
+      return resourceText(block.resource);
+    case "resource_link":
+      return joined([str(block.title) ?? "", str(block.description) ?? ""]);
+    default:
+      return jsonText(block);
+  }
+}
+
+function mcpContentText(content: unknown): string {
+  if (Array.isArray(content)) {
+    return joined(content.map(mcpBlockText));
+  }
+  if (isRecord(content) && Array.isArray(content.content)) {
+    const { content: blocks, ...rest } = content;
+    return joined([mcpContentText(blocks), jsonText(rest)]);
+  }
+  return mcpBlockText(content);
+}
+
+/** What a failed MCP call tells the model. Older items hold a string. */
+function mcpErrorText(error: unknown): string {
+  if (!isRecord(error)) {
+    return str(error) ?? "";
+  }
+  const { type: _type, content, ...rest } = error;
+  return joined([mcpContentText(content), jsonText(rest)]);
+}
+
+const RE_URL_FIELD = /(^|_)url$/i;
+
+/** The text of a web search result: its title, snippet, and the like. */
+function webResultText(result: unknown): string {
+  if (!isRecord(result) || Array.isArray(result)) {
+    return jsonText(result);
+  }
+  return joined(
+    Object.entries(result)
+      .filter(([key]) => key !== "type" && !RE_URL_FIELD.test(key))
+      .map(([, value]) => jsonText(value))
+  );
+}
+
+/** The readable text in the parts of an item passed between agents. */
+function agentText(content: unknown): string {
+  return typeof content === "string"
+    ? content
+    : joined(
+        list(content).map((part) =>
+          isRecord(part) ? (str(part.text) ?? "") : ""
+        )
+      );
+}
+
+/** Text the server's own tools returned. It is checked but never rewritten. */
+function serverToolUnits(item: InputItem, index: number): ScanUnit[] {
+  const unit = (text: string, extra: Partial<ScanUnit> = {}): ScanUnit => ({
+    source: "tool",
+    kind: "tool_result",
+    index,
+    parts: text ? [{ text, part: item, partType: item.type }] : [],
+    ...extra,
+  });
+  switch (item.type) {
+    case "program_output":
+      return [unit(str(item.result) ?? str(item.output) ?? "")];
+    case "file_search_call":
+      return list(item.results).map((result) =>
+        isRecord(result)
+          ? unit(
+              joined([str(result.text) ?? "", jsonText(result.attributes)]),
+              { kind: "search_result" }
+            )
+          : unit("")
+      );
+    case "web_search_call":
+      return list(item.results).map((result) =>
+        unit(webResultText(result), { kind: "search_result" })
+      );
+    case "code_interpreter_call":
+      return [
+        unit(
+          joined(
+            list(item.outputs).map((out) =>
+              isRecord(out) ? (str(out.logs) ?? "") : ""
+            )
+          )
+        ),
+      ];
+    case "mcp_call":
+      return [unit(mcpErrorText(item.error), { toolName: str(item.name) })];
+    case "mcp_list_tools":
+      // The definitions themselves are left out: the model has read them,
+      // one can't be removed, and a single false positive among a server's
+      // tools would fail every later turn.
+      return [unit(mcpErrorText(item.error))];
+    case "agent_message":
+      return [unit(agentText(item.content))];
+    case "multi_agent_call_output":
+      return [unit(agentText(item.output))];
+    default:
+      return [];
+  }
 }
 
 /** `instructions` and the text of every system and developer message, joined. */
@@ -170,21 +394,95 @@ function hardenParams(
   }
 }
 
-async function checkInput(
-  params: ResponsesParams,
-  items: InputItem[],
-  input: InputScope
-): Promise<void> {
-  if (typeof params.input === "string") {
-    await input.check(params.input, "user");
-  }
-  for (const item of items) {
-    if (isMessage(item) && item.role === "user") {
-      await input.check(inputText(item.content), "user");
-    } else if (!isMessage(item) && TOOL_OUTPUT_TYPES.has(item.type ?? "")) {
-      await input.check(toolOutputText(item), "tool");
+/**
+ * How each item counts toward the latest user turn. Only an assistant
+ * message ends a turn. Tool calls, their outputs, and reasoning continue
+ * it, and so does an assistant message that leads into a tool call.
+ */
+function turnRoles(items: InputItem[]): TurnRole[] {
+  const roles: TurnRole[] = items.map(() => "other");
+  let callsTools = false;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (!isMessage(item)) {
+      callsTools ||= TOOL_CALL_TYPES.has(item.type ?? "");
+    } else if (item.role === "assistant") {
+      roles[i] = assistantTurn(callsTools || item.phase === "commentary");
+    } else if (item.role === "user") {
+      roles[i] = userTurn(inputText(item.content));
+      if (roles[i] === "user") {
+        callsTools = false;
+      }
     }
   }
+  return roles;
+}
+
+function userUnits(item: InputItem, index: number, turn: number): ScanUnit[] {
+  const content = Array.isArray(item.content)
+    ? slots<unknown>(item.content)
+    : undefined;
+  const commit = content
+    ? () => {
+        item.content = content.value() as Part[];
+      }
+    : undefined;
+  return [
+    {
+      source: "user",
+      kind: "message",
+      index,
+      separator: " ",
+      history: index < turn,
+      commit,
+      parts: content
+        ? collectParts(content, isInputText)
+        : stringPart(
+            item.content,
+            (text) => {
+              item.content = text;
+            },
+            item,
+            "message"
+          ),
+    },
+    ...(content ? fileUnits(content, { index, commit, history: true }) : []),
+  ];
+}
+
+function inputUnits(params: ResponsesParams, items: InputItem[]): ScanUnit[] {
+  if (typeof params.input === "string") {
+    return [
+      {
+        source: "user",
+        kind: "message",
+        parts: [{ text: params.input, part: params.input }],
+      },
+    ];
+  }
+  const turn = latestTurnStart(turnRoles(items));
+  const names = new Map<string, string>();
+  const units: ScanUnit[] = [];
+  for (const [index, item] of items.entries()) {
+    const callId = str(item.call_id);
+    const name = str(item.name);
+    if (isMessage(item)) {
+      if (item.role === "user") {
+        units.push(...userUnits(item, index, turn));
+      }
+    } else if (TOOL_OUTPUT_TYPES.has(item.type ?? "")) {
+      units.push(
+        ...toolOutputUnits(item, index, name ?? names.get(callId ?? "")),
+        ...serverToolUnits(item, index)
+      );
+    } else {
+      if (callId && name) {
+        names.set(callId, name);
+      }
+      units.push(...serverToolUnits(item, index));
+    }
+  }
+  return units;
 }
 
 /** Guards each text once per key, so every event that repeats it agrees. */
@@ -484,7 +782,8 @@ function guardResponse(response: unknown, lookup: Lookup): void {
 export function shieldResponsesCreate(
   originalCreate: (...args: unknown[]) => unknown,
   options: ShieldProviderOptions,
-  shield: Shield
+  shield: Shield,
+  abortError?: (signal: AbortSignal) => unknown
 ): (...args: unknown[]) => Promise<unknown> {
   return async (...args: unknown[]) => {
     const original = (args[0] as ResponsesParams) ?? {};
@@ -498,11 +797,14 @@ export function shieldResponsesCreate(
 
     const systemPrompt = options.systemPrompt ?? systemText(params);
     const items = Array.isArray(params.input) ? params.input : [];
+    const instructions = shield.input.system
+      ? systemUnit(systemText(params))
+      : [];
     if (shield.harden) {
       hardenParams(params, items, shield.harden);
     }
-    const scope = shield.input.begin();
-    await checkInput(params, items, scope);
+    const scope = shield.input.begin(requestSignal(args[1]), false, abortError);
+    await scope.scan([...instructions, ...inputUnits(params, items)]);
 
     const response = await callProvider(scope, () => originalCreate(...args));
     const { output } = shield;

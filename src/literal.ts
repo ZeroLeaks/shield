@@ -14,6 +14,14 @@ function better(a: Requirement | undefined, b: Requirement): boolean {
   return minB > minA || (minB === minA && b.length < a.length);
 }
 
+function classEnd(src: string, start: number): number {
+  let i = start + 1;
+  while (i < src.length && src[i] !== "]") {
+    i += src[i] === "\\" ? 2 : 1;
+  }
+  return i + 1;
+}
+
 /** Index just past the group that opens at `start`. */
 function groupEnd(src: string, start: number): number {
   let depth = 0;
@@ -22,13 +30,7 @@ function groupEnd(src: string, start: number): number {
     if (ch === "\\") {
       i++;
     } else if (ch === "[") {
-      i++;
-      while (i < src.length && src[i] !== "]") {
-        if (src[i] === "\\") {
-          i++;
-        }
-        i++;
-      }
+      i = classEnd(src, i) - 1;
     } else if (ch === "(") {
       depth++;
     } else if (ch === ")") {
@@ -53,6 +55,9 @@ function isQuantifier(ch: string | undefined): boolean {
 
 /** Skips a quantifier (and its lazy `?`) starting at `i`. */
 function skipQuantifier(src: string, i: number): number {
+  if (!isQuantifier(src[i])) {
+    return i;
+  }
   let j = i;
   if (src[j] === "{") {
     while (j < src.length && src[j] !== "}") {
@@ -75,13 +80,7 @@ function branches(src: string): string[] {
     if (ch === "\\") {
       i++;
     } else if (ch === "[") {
-      i++;
-      while (i < src.length && src[i] !== "]") {
-        if (src[i] === "\\") {
-          i++;
-        }
-        i++;
-      }
+      i = classEnd(src, i) - 1;
     } else if (ch === "(") {
       i = groupEnd(src, i) - 1;
     } else if (ch === "|") {
@@ -93,7 +92,30 @@ function branches(src: string): string[] {
   return out;
 }
 
-// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: a small parser for regex source; each branch is one token kind.
+function groupRequirement(
+  src: string,
+  start: number,
+  end: number,
+  ignoreCase: boolean
+): Requirement | undefined {
+  if (
+    optionalAt(src, end) ||
+    src.startsWith("(?=", start) ||
+    src.startsWith("(?!", start) ||
+    src.startsWith("(?<=", start) ||
+    src.startsWith("(?<!", start)
+  ) {
+    return;
+  }
+  let inner = src.slice(start + 1, end - 1);
+  if (inner.startsWith("?:")) {
+    inner = inner.slice(2);
+  } else if (inner.startsWith("?<")) {
+    inner = inner.slice(inner.indexOf(">") + 1);
+  }
+  return requirement(inner, ignoreCase);
+}
+
 function branchRequirement(
   src: string,
   ignoreCase: boolean
@@ -115,51 +137,16 @@ function branchRequirement(
   let i = 0;
   while (i < src.length) {
     const ch = src[i];
-    if (ch === "\\") {
+    if (ch === "\\" || ch === "[") {
       endRun();
-      i += 2;
-      if (isQuantifier(src[i])) {
-        i = skipQuantifier(src, i);
-      }
-      continue;
-    }
-    if (ch === "[") {
-      endRun();
-      i++;
-      while (i < src.length && src[i] !== "]") {
-        if (src[i] === "\\") {
-          i++;
-        }
-        i++;
-      }
-      i++;
-      if (isQuantifier(src[i])) {
-        i = skipQuantifier(src, i);
-      }
+      i = skipQuantifier(src, ch === "[" ? classEnd(src, i) : i + 2);
       continue;
     }
     if (ch === "(") {
       endRun();
       const end = groupEnd(src, i);
-      const optional = optionalAt(src, end);
-      const lookaround =
-        src.startsWith("(?=", i) ||
-        src.startsWith("(?!", i) ||
-        src.startsWith("(?<=", i) ||
-        src.startsWith("(?<!", i);
-      if (!(optional || lookaround)) {
-        let inner = src.slice(i + 1, end - 1);
-        if (inner.startsWith("?:")) {
-          inner = inner.slice(2);
-        } else if (inner.startsWith("?<")) {
-          inner = inner.slice(inner.indexOf(">") + 1);
-        }
-        consider(requirement(inner, ignoreCase));
-      }
-      i = end;
-      if (isQuantifier(src[i])) {
-        i = skipQuantifier(src, i);
-      }
+      consider(groupRequirement(src, i, end, ignoreCase));
+      i = skipQuantifier(src, end);
       continue;
     }
     if (optionalAt(src, i)) {

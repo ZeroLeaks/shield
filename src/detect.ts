@@ -3,6 +3,19 @@ const RISK_RANK = { none: 0, low: 1, medium: 2, high: 3, critical: 4 } as const;
 import { DEFAULT_SHIELD_CHANNEL, type ShieldChannel } from "./channels";
 import { classifierThresholds, classify } from "./classifier";
 import { decodePayloads } from "./decode";
+import {
+  type BatchItem,
+  type ContextHints,
+  type DetectorHooks,
+  hostedHooks,
+  isExact,
+  limitOf,
+  mapBounded,
+  markExact,
+  withHints,
+} from "./detector-hooks";
+import { ShieldError } from "./errors";
+import { withHostedFields } from "./hosted-result";
 import { htmlText, looksLikeHtml } from "./html";
 import {
   INJECTION_PATTERNS,
@@ -16,6 +29,7 @@ import {
   type DetectNormalizationOptions,
   resolveDetectNormalization,
 } from "./normalization";
+import { splitsPair, splitText } from "./text-input";
 
 export type { DetectNormalizationOptions } from "./normalization";
 
@@ -39,6 +53,8 @@ export interface DetectResult {
 export interface DetectContext {
   /** Where the input reaches the model: `DetectOptions.channel`, or `unspecified`. */
   channel: ShieldChannel;
+  /** Aborted when the caller no longer needs the verdict. Absent when the call has no signal. */
+  signal?: AbortSignal;
 }
 
 export interface DetectOptions {
@@ -68,7 +84,9 @@ export interface DetectOptions {
    * `mcp_description` for tool definitions. Default `unspecified`.
    */
   channel?: ShieldChannel;
-  /** Optional async verifier. When detection fires, called with (input, result, context). Return `{ detected: false }` to override (e.g. LLM verification). Return `null` to keep original. */
+  /** Cancels asynchronous detection. Passed on as `DetectContext.signal`. */
+  signal?: AbortSignal;
+  /** Optional async verifier. When detection fires, called with (input, result, context). Return `{ detected: false }` to override (e.g. LLM verification). Return `null` to keep original. It is not asked about input that matched your own `denyPhrases` or `customPatterns`. */
   secondaryDetector?: (
     input: string,
     result: DetectResult,
@@ -517,15 +535,7 @@ function windows(text: string, size = WINDOW_SIZE): string[] {
   if (text.length <= size) {
     return [text];
   }
-  const out: string[] = [];
-  const step = size - Math.min(WINDOW_OVERLAP, Math.floor(size / 2));
-  for (let start = 0; start < text.length; start += step) {
-    out.push(text.slice(start, start + size));
-    if (start + size >= text.length) {
-      break;
-    }
-  }
-  return out;
+  return splitText(text, size, WINDOW_OVERLAP).map((piece) => piece.text);
 }
 
 /**
@@ -534,7 +544,23 @@ function windows(text: string, size = WINDOW_SIZE): string[] {
  */
 export function inputPieces(input: string, options: DetectOptions): string[] {
   const size = options.maxInputLength ?? DEFAULT_MAX_INPUT_LENGTH;
+  if (splitsElsewhere(options)) {
+    return [input];
+  }
   return size >= 1 ? windows(input, size) : [input];
+}
+
+/**
+ * Whether a hosted detector takes input whole and splits it itself, at its
+ * own limit or the caller's `maxInputLength`, so that the spans it reports
+ * keep their offsets in the whole input.
+ */
+function splitsElsewhere(options: DetectOptions): boolean {
+  const hooks = hostedHooks(options);
+  return (
+    hooks !== undefined &&
+    (options.maxInputLength === undefined || hooks.splitsInput === true)
+  );
 }
 
 function escapeRegExp(s: string): string {
@@ -673,13 +699,26 @@ export function detect(
   input: string,
   rawOptions: DetectOptions = {}
 ): DetectResult {
-  const options = resolveOptions(rawOptions);
+  return scan(input, resolveOptions(rawOptions));
+}
+
+function scan(
+  input: string,
+  options: DetectOptions,
+  only?: CompiledPatternDef[]
+): DetectResult {
   if (!input || typeof input !== "string") {
     return { detected: false, risk: "none", matches: [], score: 0 };
   }
 
   const maxLen = options.maxInputLength ?? DEFAULT_MAX_INPUT_LENGTH;
-  const bounded = input.length > maxLen ? input.slice(0, maxLen) : input;
+  let bounded = input;
+  if (input.length > maxLen) {
+    bounded = input.slice(
+      0,
+      maxLen > 1 && splitsPair(input, maxLen) ? maxLen - 1 : maxLen
+    );
+  }
   const scanned = options.allowPhrases?.length
     ? removeAllowedPhrases(bounded, options.allowPhrases)
     : bounded;
@@ -687,7 +726,7 @@ export function detect(
   const excluded = new Set(options.excludeCategories ?? []);
   const state: ScanState = {
     options,
-    defs: compilePatterns(options, excluded),
+    defs: only ?? compilePatterns(options, excluded),
     excluded,
     thresholdIdx: RISK_ORDER.indexOf(options.threshold || "medium"),
     findings: [],
@@ -731,6 +770,151 @@ async function orElse(
 }
 
 /**
+ * What the caller's own `denyPhrases` and `customPatterns` found in `input`.
+ * They are the caller's decision, so no verifier may overrule them.
+ */
+function callerVerdict(
+  input: string,
+  options: DetectOptions
+): DetectResult | undefined {
+  if (!(options.customPatterns?.length || options.denyPhrases?.length)) {
+    return;
+  }
+  const resolved = resolveOptions(options);
+  const excluded = new Set(resolved.excludeCategories ?? []);
+  const defs = compilePatterns(resolved, excluded).filter((d) => d.custom);
+  if (defs.length === 0) {
+    return;
+  }
+  const own = new Set(defs.map((d) => d.category));
+  const rules: DetectOptions = { ...resolved, classifier: false };
+  const find = (pieces: string[], using: DetectOptions) => {
+    for (const piece of pieces) {
+      const verdict = scan(piece, using, defs);
+      if (
+        verdict.detected &&
+        verdict.matches.some((m) => own.has(m.category))
+      ) {
+        return verdict;
+      }
+    }
+  };
+  const size = options.maxInputLength ?? DEFAULT_MAX_INPUT_LENGTH;
+  if (!(splitsElsewhere(options) && size >= 1)) {
+    return find([input], rules);
+  }
+  const verdict = find(windows(input, size), rules);
+  if (verdict || size >= DEFAULT_MAX_INPUT_LENGTH || input.length <= size) {
+    return verdict;
+  }
+  // A match longer than the overlap of small pieces spans their boundary.
+  return find(windows(input, DEFAULT_MAX_INPUT_LENGTH), {
+    ...rules,
+    maxInputLength: DEFAULT_MAX_INPUT_LENGTH,
+  });
+}
+
+/**
+ * A copy of `options` whose `channel` hosted detectors use as given, even
+ * when it is `unspecified`. Without the mark, `unspecified` leaves the
+ * detector's own channel in force.
+ */
+export function withExactChannel(options: DetectOptions): DetectOptions {
+  return markExact(options);
+}
+
+function hintsFor(input: string, options: DetectOptions): ContextHints {
+  const hints: ContextHints = {};
+  if (isExact(options)) {
+    hints.exact = true;
+  }
+  const limit = limitOf(options);
+  if (
+    limit !== undefined &&
+    input.length > limit &&
+    hostedHooks(options)?.limitsInput === true
+  ) {
+    hints.limit = limit;
+  }
+  const size = options.maxInputLength;
+  if (
+    size !== undefined &&
+    size >= 1 &&
+    input.length > size &&
+    hostedHooks(options)?.splitsInput === true
+  ) {
+    hints.pieceSize = size;
+  }
+  return hints;
+}
+
+function batchItemOf(input: string, options: DetectOptions): BatchItem {
+  return {
+    input,
+    channel: options.channel ?? DEFAULT_SHIELD_CHANNEL,
+    ...hintsFor(input, options),
+  };
+}
+
+const hinted = (hints: ContextHints): boolean =>
+  hints.exact === true ||
+  hints.pieceSize !== undefined ||
+  hints.limit !== undefined;
+
+function contextOf(input: string, options: DetectOptions): DetectContext {
+  const context: DetectContext = {
+    channel: options.channel ?? DEFAULT_SHIELD_CHANNEL,
+  };
+  if (options.signal) {
+    context.signal = options.signal;
+  }
+  const hints = hintsFor(input, options);
+  return hinted(hints) ? withHints(context, hints) : context;
+}
+
+type SlowDetector = NonNullable<DetectOptions["secondaryDetector"]>;
+
+/** Whether `detect` read only the start of input a hosted detector takes whole. */
+function readInPart(input: string, options: DetectOptions): boolean {
+  return (
+    input.length > (options.maxInputLength ?? DEFAULT_MAX_INPUT_LENGTH) &&
+    splitsElsewhere(options)
+  );
+}
+
+/** The final verdict when no slow detector runs. */
+function settledVerdict(
+  plan: DetectResult | undefined,
+  { input, result, options }: SlowItem
+): DetectResult {
+  return plan && (!result.detected || readInPart(input, options))
+    ? plan
+    : result;
+}
+
+/** The detector `slowDetection` would call, or the caller's own final verdict. */
+function slowPlan(
+  input: string,
+  result: DetectResult,
+  options: DetectOptions
+): SlowDetector | DetectResult | undefined {
+  if (result.detected) {
+    const verify = options.secondaryDetector;
+    return verify ? (callerVerdict(input, options) ?? verify) : undefined;
+  }
+  if (readInPart(input, options)) {
+    const verdict = callerVerdict(input, options);
+    if (verdict) {
+      return verdict;
+    }
+  }
+  const escalate = options.escalate;
+  if (escalate && (result.score ?? 0) >= (escalate.minScore ?? 0.15)) {
+    return escalate.detector;
+  }
+}
+
+/**
  * What `detectAsync` does after `detect` returned `result`: the
  * `secondaryDetector` on a detection, or `escalate` on input the classifier
  * is unsure about. `undefined` when neither runs, so `result` is final.
@@ -740,17 +924,230 @@ export function slowDetection(
   result: DetectResult,
   options: DetectOptions
 ): Promise<DetectResult> | undefined {
-  const context: DetectContext = {
-    channel: options.channel ?? DEFAULT_SHIELD_CHANNEL,
-  };
-  if (result.detected) {
-    const verify = options.secondaryDetector;
-    return verify ? orElse(verify(input, result, context), result) : undefined;
+  const plan = slowPlan(input, result, options);
+  if (plan === undefined) {
+    return;
   }
-  const escalate = options.escalate;
-  if (escalate && (result.score ?? 0) >= (escalate.minScore ?? 0.15)) {
-    return orElse(escalate.detector(input, result, context), result);
+  if (typeof plan !== "function") {
+    const verdict = settledVerdict(plan, { input, result, options });
+    return verdict === result ? undefined : Promise.resolve(verdict);
   }
+  const hints = hintsFor(input, options);
+  const hooks = hinted(hints) ? hostedHooks(options) : undefined;
+  if (hooks) {
+    // Through the hooks, so that layers wrapped around them see the hints.
+    const item = batchItemOf(input, options);
+    return orElse(
+      hooks.detectMany([item], options.signal).then(([verdict]) => verdict),
+      result
+    );
+  }
+  return orElse(plan(input, result, contextOf(input, options)), result);
+}
+
+export interface SlowItem {
+  input: string;
+  result: DetectResult;
+  options: DetectOptions;
+}
+
+/** How many custom detectors `slowDetectionMany` runs at once. */
+const CUSTOM_CONCURRENCY = 4;
+
+/**
+ * `slowDetection` over several inputs, in order. Inputs for one hosted
+ * detector share batched requests; other detectors run a few at a time.
+ */
+export async function slowDetectionMany(
+  items: readonly SlowItem[],
+  concurrency = CUSTOM_CONCURRENCY
+): Promise<DetectResult[]> {
+  const results = items.map((item) => item.result);
+  const groups = new Map<
+    DetectorHooks,
+    { signal: AbortSignal | undefined; indexes: number[]; batch: BatchItem[] }
+  >();
+  const single: number[] = [];
+  for (const [index, item] of items.entries()) {
+    const { input, result, options } = item;
+    const plan = slowPlan(input, result, options);
+    if (typeof plan !== "function") {
+      results[index] = settledVerdict(plan, item);
+      continue;
+    }
+    const hooks = hostedHooks(options);
+    if (!hooks) {
+      single.push(index);
+      continue;
+    }
+    let group = groups.get(hooks);
+    if (!group) {
+      group = { signal: options.signal, indexes: [], batch: [] };
+      groups.set(hooks, group);
+    }
+    group.indexes.push(index);
+    group.batch.push(batchItemOf(input, options));
+  }
+  await Promise.all([
+    ...[...groups].map(async ([hooks, { signal, indexes, batch }]) => {
+      const verdicts = await hooks.detectMany(batch, signal);
+      for (const [i, index] of indexes.entries()) {
+        results[index] = verdicts[i];
+      }
+    }),
+    mapBounded(single, concurrency, async (index) => {
+      const { input, result, options } = items[index];
+      results[index] = (await slowDetection(input, result, options)) ?? result;
+    }),
+  ]);
+  return results;
+}
+
+const ignore = (): void => undefined;
+
+function canceled(): ShieldError {
+  return new ShieldError("Shield detection was canceled.", "SHIELD_ABORTED");
+}
+
+/** `promise`, or a cancellation as soon as `signal` aborts. */
+function unlessCanceled(
+  promise: Promise<DetectResult>,
+  signal: AbortSignal | undefined
+): Promise<DetectResult> {
+  if (!signal) {
+    return promise;
+  }
+  return new Promise((resolve, reject) => {
+    const abort = (): void => reject(canceled());
+    if (signal.aborted) {
+      abort();
+    } else {
+      signal.addEventListener("abort", abort, { once: true });
+    }
+    promise.then(resolve, reject).finally(() => {
+      signal.removeEventListener("abort", abort);
+    });
+  });
+}
+
+interface Group {
+  hooks: DetectorHooks;
+  signal: AbortSignal | undefined;
+  indexes: number[];
+  batch: BatchItem[];
+}
+
+function settleGroup({ hooks, signal, batch }: Group): Promise<DetectResult>[] {
+  try {
+    if (typeof hooks.settleMany === "function") {
+      const settled = hooks.settleMany(batch, signal);
+      return batch.map((_, i) => Promise.resolve(settled[i]));
+    }
+    // Detectors from before `settleMany` answer for the whole batch.
+    const all = hooks.detectMany(batch, signal);
+    return batch.map((_, i) =>
+      unlessCanceled(
+        all.then((verdicts) => verdicts[i]),
+        signal
+      )
+    );
+  } catch (error) {
+    return batch.map(() => Promise.reject(error));
+  }
+}
+
+interface Waiting {
+  detector: SlowDetector;
+  item: SlowItem;
+  resolve(result: DetectResult): void;
+  reject(error: unknown): void;
+}
+
+async function settleOne({ detector, item, resolve, reject }: Waiting) {
+  const { input, result, options } = item;
+  try {
+    if (options.signal?.aborted) {
+      throw canceled();
+    }
+    resolve(
+      await unlessCanceled(
+        orElse(detector(input, result, contextOf(input, options)), result),
+        options.signal
+      )
+    );
+  } catch (error) {
+    reject(error);
+  }
+}
+
+function groupFor(
+  groups: Group[],
+  hooks: DetectorHooks,
+  signal: AbortSignal | undefined
+): Group {
+  let group = groups.find((g) => g.hooks === hooks && g.signal === signal);
+  if (!group) {
+    group = { hooks, signal, indexes: [], batch: [] };
+    groups.push(group);
+  }
+  return group;
+}
+
+/** Places one item: settled now, in a hosted group, or waiting its turn. */
+function place(
+  item: SlowItem,
+  index: number,
+  groups: Group[],
+  waiting: Waiting[]
+): Promise<DetectResult> | undefined {
+  const { input, result, options } = item;
+  try {
+    const plan = slowPlan(input, result, options);
+    if (typeof plan !== "function") {
+      return Promise.resolve(settledVerdict(plan, item));
+    }
+    const hooks = hostedHooks(options);
+    if (hooks) {
+      const group = groupFor(groups, hooks, options.signal);
+      group.batch.push(batchItemOf(input, options));
+      group.indexes.push(index);
+      return;
+    }
+    return new Promise((resolve, reject) => {
+      waiting.push({ detector: plan, item, resolve, reject });
+    });
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+/**
+ * `slowDetectionMany` with one promise per input, each settling on its
+ * own. Inputs decided locally settle at once, and hosted inputs as soon as
+ * the request carrying them is answered. A failure rejects only the inputs
+ * it concerns. Aborting an input's `signal` stops its outstanding work.
+ */
+export function slowDetectionSettled(
+  items: readonly SlowItem[]
+): Promise<DetectResult>[] {
+  const groups: Group[] = [];
+  const waiting: Waiting[] = [];
+  const settled = Array.from(items, (item, index) =>
+    place(item, index, groups, waiting)
+  ) as Promise<DetectResult>[];
+  for (const group of groups) {
+    for (const [i, verdict] of settleGroup(group).entries()) {
+      settled[group.indexes[i]] = verdict;
+    }
+  }
+  if (waiting.length > 0) {
+    mapBounded(waiting, CUSTOM_CONCURRENCY, settleOne).catch(ignore);
+  }
+  for (const verdict of settled) {
+    // The caller may stop reading before a later input fails.
+    verdict.catch(ignore);
+  }
+  return settled;
 }
 
 /**
@@ -858,7 +1255,10 @@ export function detectConversation(
   };
 }
 
-/** The results for parts of one input as one: the highest risk and score, and each match once. */
+/**
+ * The results for parts of one input as one: the highest risk and score, and
+ * each match once. Hosted results keep their model and the worst coverage.
+ */
 export function mergeDetectResults(results: DetectResult[]): DetectResult {
   if (results.length === 1) {
     return results[0];
@@ -883,10 +1283,13 @@ export function mergeDetectResults(results: DetectResult[]): DetectResult {
       }
     }
   }
-  return {
-    detected: results.some((result) => result.detected),
-    risk,
-    matches,
-    score,
-  };
+  return withHostedFields(
+    {
+      detected: results.some((result) => result.detected),
+      risk,
+      matches,
+      score,
+    },
+    results
+  );
 }

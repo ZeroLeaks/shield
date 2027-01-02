@@ -5,7 +5,7 @@
  */
 
 import type { ToolLabel, ToolPolicyOptions, ToolPolicyRule } from "../policy";
-import { hasOwn, isJsonObject } from "../type-guards";
+import { hasOwn, isCount, isJsonObject } from "../type-guards";
 
 /** Everything wrong with a policy file, one problem per entry. */
 export class PolicyFileError extends Error {
@@ -40,10 +40,6 @@ const UNSUPPORTED: Record<string, string> = {
   state:
     "can't be set in a policy file: each run of the proxy starts a new session",
 };
-
-function isCount(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0;
-}
 
 function isLabel(value: unknown): value is ToolLabel {
   return LABELS.some((label) => label === value);

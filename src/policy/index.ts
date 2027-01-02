@@ -6,8 +6,9 @@
  */
 
 import { isAllowedHost } from "../output/hosts";
+import { shownName } from "../shown-name";
 import { schemaOf, type ToolDefinition, unwrap } from "../tools";
-import { asRecord, hasOwn } from "../type-guards";
+import { asRecord, hasOwn, isCount } from "../type-guards";
 import { globMatch, guessToolLabels, type ToolLabel } from "./names";
 import { type SchemaViolation, validateSchema } from "./schema";
 
@@ -148,19 +149,10 @@ export interface ToolPolicy {
 const DEFAULT_SOURCE = "tools";
 const MAX_SOURCES = 8;
 const MAX_SOURCES_IN_MESSAGE = 3;
-const MAX_NAME_IN_MESSAGE = 64;
 const MAX_VIOLATIONS = 5;
 const RE_DESTINATION_SEPARATORS = /[,;]/;
 const RE_ANGLE_ADDRESS = /<([^<>]*)>\s*$/;
 const RE_MAILTO = /^mailto:/i;
-
-function shown(name: string): string {
-  return JSON.stringify(
-    name.length > MAX_NAME_IN_MESSAGE
-      ? `${name.slice(0, MAX_NAME_IN_MESSAGE)}...`
-      : name
-  );
-}
 
 /**
  * The JSON Schema in a tool's schema field: the field itself, the JSON
@@ -312,10 +304,6 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
   return typeof (value as PromiseLike<unknown> | null)?.then === "function";
 }
 
-function isCount(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0;
-}
-
 function checkOptions(options: ToolPolicyOptions): void {
   if (options.maxTotalCalls !== undefined && !isCount(options.maxTotalCalls)) {
     throw new RangeError("maxTotalCalls must be a whole number, 0 or more");
@@ -323,7 +311,7 @@ function checkOptions(options: ToolPolicyOptions): void {
   for (const [pattern, rule] of Object.entries(options.rules ?? {})) {
     if (rule.maxCalls !== undefined && !isCount(rule.maxCalls)) {
       throw new RangeError(
-        `rules[${shown(pattern)}].maxCalls must be a whole number, 0 or more`
+        `rules[${shownName(pattern)}].maxCalls must be a whole number, 0 or more`
       );
     }
   }
@@ -490,7 +478,7 @@ export function createToolPolicy(options: ToolPolicyOptions = {}): ToolPolicy {
       return refuse(
         name,
         "call_limit",
-        `Tool ${shown(name)} reached its limit of ${limit} call${limit === 1 ? "" : "s"} in this session.`
+        `Tool ${shownName(name)} reached its limit of ${limit} call${limit === 1 ? "" : "s"} in this session.`
       );
     }
     const max = options.maxTotalCalls;
@@ -515,7 +503,7 @@ export function createToolPolicy(options: ToolPolicyOptions = {}): ToolPolicy {
     return refuse(
       name,
       "untrusted_to_sink",
-      `Tool ${shown(name)} can send data out, and this session has seen ${seen}.`
+      `Tool ${shownName(name)} can send data out, and this session has seen ${seen}.`
     );
   };
 
@@ -524,14 +512,14 @@ export function createToolPolicy(options: ToolPolicyOptions = {}): ToolPolicy {
       return refuse(
         name,
         "denied_tool",
-        `Tool ${shown(name)} is on the deny list.`
+        `Tool ${shownName(name)} is on the deny list.`
       );
     }
     if (options.allow && !options.allow.some((p) => globMatch(p, name))) {
       return refuse(
         name,
         "tool_not_allowed",
-        `Tool ${shown(name)} is not on the allow list.`
+        `Tool ${shownName(name)} is not on the allow list.`
       );
     }
     return null;
@@ -559,7 +547,7 @@ export function createToolPolicy(options: ToolPolicyOptions = {}): ToolPolicy {
       return refuse(
         name,
         "undeclared_tool",
-        `Tool ${shown(name)} is not a declared tool.`
+        `Tool ${shownName(name)} is not a declared tool.`
       );
     }
     const violations = validate ? violationsFor(schemas, parsed) : [];
@@ -570,7 +558,7 @@ export function createToolPolicy(options: ToolPolicyOptions = {}): ToolPolicy {
     return refuse(
       name,
       "invalid_arguments",
-      `The arguments for tool ${shown(name)} don't match its schema: ${listed}.`,
+      `The arguments for tool ${shownName(name)} don't match its schema: ${listed}.`,
       violations
     );
   };

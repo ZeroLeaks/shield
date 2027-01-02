@@ -5,16 +5,8 @@
  */
 
 import type { ShieldChannel } from "../channels";
+import type { DetectOptions, DetectResult } from "../detect";
 import {
-  type DetectOptions,
-  type DetectResult,
-  detect,
-  inputPieces,
-  mergeDetectResults,
-  slowDetection,
-} from "../detect";
-import {
-  InjectionDetectedError,
   type InjectionSource,
   LeakDetectedError,
   OutputBlockedError,
@@ -36,6 +28,18 @@ import {
   sanitizeWithRedactions,
 } from "../sanitize";
 import { isNonEmptyString } from "../type-guards";
+import {
+  createInputGuard,
+  type IncompleteCoveragePolicy,
+  type InputGuard,
+  type InputScope,
+} from "./input-guard";
+import type {
+  ShieldChannelResolver,
+  ShieldContentKind,
+  ShieldFileLoader,
+  ShieldRedaction,
+} from "./input-scan";
 import {
   type ChunkResult,
   isAsyncIterable,
@@ -59,6 +63,11 @@ export interface ShieldProviderOptions {
    * `detect: false` does not turn it off. Its `channel` defaults to
    * `tool_result`, also when it reuses the `detect` options. Never declare
    * tool output a `document`.
+   *
+   * Attached files are checked with pattern rules only unless these
+   * options set `classifier`, `sensitivity: "strict"` or `"balanced"`, or
+   * an asynchronous detector. Hosted checks read the first 200,000
+   * characters of each attached file.
    */
   scanToolResults?: boolean | DetectOptions;
   /**
@@ -77,7 +86,40 @@ export interface ShieldProviderOptions {
   streamingChunkSize?: number;
   onDetection?: "block" | "warn";
   throwOnLeak?: boolean;
-  /** Called on every detection, with where it was found. */
+  /**
+   * Chooses the channel for each piece of text, such as `email` for an
+   * inbox tool's results or `agent_message` for another agent's output.
+   * Return nothing to keep the default. Takes precedence over every other
+   * channel setting. Parts of one message given different channels are
+   * checked separately.
+   */
+  resolveChannel?: ShieldChannelResolver;
+  /** Channels for tool results by tool name, such as `{ read_inbox: "email" }`. */
+  toolChannels?: Readonly<Record<string, ShieldChannel>>;
+  /** Channels by kind of content, such as `{ document: "document" }`. */
+  contentChannels?: Partial<Record<ShieldContentKind, ShieldChannel>>;
+  /**
+   * Also check the system prompt, under the `system_prompt` channel. A
+   * detection follows `onDetection`. Default `false`.
+   */
+  scanSystemPrompt?: boolean;
+  /**
+   * What happens to a clean hosted result whose coverage is truncated.
+   * `"allow"` (default) accepts it. `"warn"` reports it to
+   * `onCoverageWarning`, or to `console.warn`. `"block"` treats it as a
+   * detection in the `incomplete_coverage` category. `"throw"` throws a
+   * `ShieldError` with code `SHIELD_INCOMPLETE_COVERAGE`. Flagged results
+   * are always handled as detections.
+   */
+  onIncompleteCoverage?: IncompleteCoveragePolicy;
+  /** Called for each truncated clean result with `onIncompleteCoverage: "warn"`. */
+  onCoverageWarning?: (result: DetectResult, source: InjectionSource) => void;
+  /**
+   * Supplies the text of a file the request only refers to by URL or ID,
+   * so it can be checked. Shield never fetches files itself.
+   */
+  loadFileText?: ShieldFileLoader;
+  /** Called on every detection, with a copy of the result and where it was found. */
   onInjectionDetected?: (result: DetectResult, source: InjectionSource) => void;
   onLeakDetected?: (result: SanitizeResult) => void;
   /** Scan model output for credentials, exfiltration links, and optionally personal data and canaries, and redact what's found. `false` turns it off. Default: secrets and exfiltration on, PII off. */
@@ -90,9 +132,20 @@ export interface ShieldProviderOptions {
   canary?: string | boolean;
 }
 
-/** The longest text whose detection result is cached. */
-const MAX_CACHED_TEXT = 64 * 1024;
-const CACHE_ENTRIES = 256;
+/** Options of the wrappers that can rewrite the request they send. */
+export interface ShieldHistoryOptions extends ShieldProviderOptions {
+  /**
+   * What happens to flagged tool results, documents, and user messages
+   * from earlier turns. `"throw"` (default) applies `onDetection`.
+   * `"redact"` replaces the flagged text with `[REDACTED]` in the outgoing
+   * copy and continues. The latest user turn still follows `onDetection`.
+   * `"redact"` cannot be combined with `onDetection: "warn"`.
+   */
+  onFlaggedHistory?: "throw" | "redact";
+  /** Called for each piece of history that was redacted. */
+  onHistoryRedacted?: (redaction: ShieldRedaction) => void;
+}
+
 /** Output scanning holds back more text in chunked mode, for long findings. */
 const OUTPUT_OVERLAP = 512;
 const MAX_OBJECT_DEPTH = 64;
@@ -125,304 +178,7 @@ export function jsonText(value: unknown): string {
   return parts.join("\n");
 }
 
-interface Lru<V> {
-  get(key: string): V | undefined;
-  set(key: string, value: V): void;
-}
-
-function createLru<V>(max: number): Lru<V> {
-  const map = new Map<string, V>();
-  return {
-    get(key) {
-      const value = map.get(key);
-      if (value !== undefined) {
-        map.delete(key);
-        map.set(key, value);
-      }
-      return value;
-    },
-    set(key, value) {
-      map.delete(key);
-      map.set(key, value);
-      if (map.size > max) {
-        const oldest = map.keys().next();
-        if (!oldest.done) {
-          map.delete(oldest.value);
-        }
-      }
-    },
-  };
-}
-
-export interface InputGuard {
-  /** Whether user messages are checked. */
-  readonly user: boolean;
-  /** Whether tool results are checked. */
-  readonly tool: boolean;
-  /** Reports an injection in `text`, and throws unless `onDetection` is "warn". Runs `secondaryDetector` and `escalate`. */
-  check(text: string, source: InjectionSource): Promise<void>;
-  /** Same, without `secondaryDetector` and `escalate`. */
-  checkSync(text: string, source: InjectionSource): void;
-  /**
-   * Like `check`, but returns the result instead of throwing, whatever
-   * `onDetection` is. An injection is still reported to
-   * `onInjectionDetected`. `undefined` when `text` is empty or detection is
-   * off for `source`. `channel` replaces every other channel, including
-   * one the caller set in the options, so a wrapper passing it must resolve
-   * the caller's channel first.
-   */
-  inspect(
-    text: string,
-    source: InjectionSource,
-    channel?: ShieldChannel
-  ): Promise<DetectResult | undefined>;
-  /** The checks of one request. Never share a scope between requests. */
-  begin(): InputScope;
-}
-
-/**
- * The checks of one request. Without `parallelDetection`, `check` is
- * `InputGuard.check` and `settle` does nothing. With it, `check` reports
- * what the fast check finds right away, as `InputGuard.check` would, and
- * starts `escalate` without waiting for it; `settle` waits for every
- * verdict it started, in order, and reports them the same way.
- */
-export interface InputScope {
-  /** Whether tool results are checked. */
-  readonly tool: boolean;
-  /** Whether a verdict `check` started has not settled cleanly yet. */
-  readonly pending: boolean;
-  check(text: string, source: InjectionSource): Promise<void>;
-  /**
-   * Waits for the verdicts `check` started and reports them: throws
-   * `InjectionDetectedError` unless `onDetection` is "warn", or the error a
-   * detector threw. Calling it again returns the same result.
-   */
-  settle(): Promise<void>;
-}
-
 const noop = (): void => undefined;
-
-/** Whether `detectAsync` can give a different result than `detect`. */
-function hasAsyncDetector(options: DetectOptions): boolean {
-  return Boolean(options.secondaryDetector || options.escalate);
-}
-
-/**
- * `detect` over all of `text`, past `maxInputLength`, and the verdict of
- * `secondaryDetector` or `escalate` when one runs (see `slowDetection`).
- */
-function detectWhole(
-  text: string,
-  options: DetectOptions
-): { result: DetectResult; slow: Promise<DetectResult> | undefined } {
-  const pieces = inputPieces(text, options);
-  const results = pieces.map((piece) => detect(piece, options));
-  const slows = pieces.map((piece, i) =>
-    slowDetection(piece, results[i], options)
-  );
-  const result = mergeDetectResults(results);
-  if (slows.every((slow) => slow === undefined)) {
-    return { result, slow: undefined };
-  }
-  const slow = Promise.all(slows.map((s, i) => s ?? results[i])).then(
-    mergeDetectResults
-  );
-  return { result, slow };
-}
-
-function toolDetectOptions(
-  options: ShieldProviderOptions
-): DetectOptions | null {
-  const { scanToolResults } = options;
-  if (scanToolResults === false) {
-    return null;
-  }
-  if (typeof scanToolResults === "object") {
-    return {
-      ...scanToolResults,
-      channel: scanToolResults.channel ?? "tool_result",
-    };
-  }
-  // The user-message options' channel describes user messages, not tool output.
-  return { ...(options.detect || {}), channel: "tool_result" };
-}
-
-function userDetectOptions(
-  options: ShieldProviderOptions
-): DetectOptions | null {
-  if (options.detect === false) {
-    return null;
-  }
-  const detectOptions = options.detect || {};
-  return { ...detectOptions, channel: detectOptions.channel ?? "user" };
-}
-
-/**
- * Detection is deterministic for fixed options, and agent loops resend the
- * whole history every turn, so results for texts up to 64KB are cached.
- * Results a `secondaryDetector` or `escalate` detector could change are not.
- */
-function createInputGuard(options: ShieldProviderOptions): InputGuard {
-  const byUser = userDetectOptions(options);
-  const byTool = toolDetectOptions(options);
-  const cache = createLru<DetectResult>(CACHE_ENTRIES);
-  const optionsFor = (source: InjectionSource) =>
-    source === "user" ? byUser : byTool;
-  const cacheKey = (
-    text: string,
-    source: InjectionSource,
-    detectOptions: DetectOptions
-  ): string | undefined =>
-    hasAsyncDetector(detectOptions) || text.length > MAX_CACHED_TEXT
-      ? undefined
-      : `${source}:${text}`;
-
-  const report = (result: DetectResult, source: InjectionSource): void => {
-    if (!result.detected) {
-      return;
-    }
-    options.onInjectionDetected?.(result, source);
-    if ((options.onDetection ?? "block") === "block") {
-      throw new InjectionDetectedError(
-        result.risk,
-        result.matches.map((m) => m.category),
-        source
-      );
-    }
-  };
-
-  const detectSync = (
-    text: string,
-    source: InjectionSource,
-    detectOptions: DetectOptions
-  ): DetectResult => {
-    const key = cacheKey(text, source, detectOptions);
-    let result = key === undefined ? undefined : cache.get(key);
-    if (!result) {
-      result = detectWhole(text, detectOptions).result;
-      if (key !== undefined) {
-        cache.set(key, result);
-      }
-    }
-    return result;
-  };
-
-  const run = async (
-    text: string,
-    source: InjectionSource,
-    channel?: ShieldChannel
-  ): Promise<DetectResult | undefined> => {
-    const sourceOptions = optionsFor(source);
-    const detectOptions =
-      sourceOptions && channel ? { ...sourceOptions, channel } : sourceOptions;
-    if (!(detectOptions && text)) {
-      return;
-    }
-    if (!hasAsyncDetector(detectOptions)) {
-      return detectSync(text, source, detectOptions);
-    }
-    const { result, slow } = detectWhole(text, detectOptions);
-    return slow ? await slow : result;
-  };
-
-  const user = byUser !== null;
-  const tool = byTool !== null;
-  const check = async (text: string, source: InjectionSource) => {
-    const result = await run(text, source);
-    if (result) {
-      report(result, source);
-    }
-  };
-  const serial: InputScope = {
-    tool,
-    pending: false,
-    check,
-    settle: () => Promise.resolve(),
-  };
-
-  const parallelScope = (): InputScope => {
-    const started: Array<{
-      verdict: Promise<DetectResult>;
-      source: InjectionSource;
-    }> = [];
-    let settling: Promise<void> | undefined;
-    let pending = false;
-
-    const reportAll = async (batch: typeof started): Promise<void> => {
-      for (const { verdict, source } of batch) {
-        report(await verdict, source);
-      }
-    };
-
-    return {
-      tool,
-      get pending() {
-        return pending;
-      },
-      async check(text, source) {
-        const detectOptions = optionsFor(source);
-        if (!(detectOptions && text)) {
-          return;
-        }
-        if (!hasAsyncDetector(detectOptions)) {
-          report(detectSync(text, source, detectOptions), source);
-          return;
-        }
-        const { result, slow } = detectWhole(text, detectOptions);
-        if (!slow) {
-          report(result, source);
-          return;
-        }
-        if (result.detected) {
-          // Text the fast check flagged waits for the secondaryDetector, so
-          // it never reaches the provider unless the verifier clears it.
-          report(await slow, source);
-          return;
-        }
-        // Left unawaited if a later check throws first.
-        slow.catch(noop);
-        started.push({ verdict: slow, source });
-        pending = true;
-      },
-      settle() {
-        if (started.length > 0) {
-          const batch = started.splice(0);
-          const next = (settling ?? Promise.resolve()).then(() =>
-            reportAll(batch)
-          );
-          settling = next;
-          next.then(() => {
-            if (settling === next && started.length === 0) {
-              pending = false;
-            }
-          }, noop);
-        }
-        return settling ?? Promise.resolve();
-      },
-    };
-  };
-
-  return {
-    user,
-    tool,
-    check,
-    checkSync(text, source) {
-      const detectOptions = optionsFor(source);
-      if (detectOptions && text) {
-        report(detectSync(text, source, detectOptions), source);
-      }
-    },
-    async inspect(text, source, channel) {
-      const result = await run(text, source, channel);
-      if (result?.detected) {
-        options.onInjectionDetected?.(result, source);
-      }
-      return result;
-    },
-    begin: options.parallelDetection ? parallelScope : () => serial,
-  };
-}
 
 /** Closes `iterator` without waiting for it. */
 function close(iterator: AsyncIterator<unknown>): void {
@@ -922,7 +678,7 @@ function validateCanary(canary: unknown, option: string): string {
 }
 
 /** Resolves a wrapper's options once, when the wrapper is created. */
-export function createShield(options: ShieldProviderOptions): Shield {
+export function createShield(options: ShieldHistoryOptions): Shield {
   const hardenOptions = options.harden === false ? false : options.harden || {};
   let canary: string | undefined;
   if (options.canary === true) {

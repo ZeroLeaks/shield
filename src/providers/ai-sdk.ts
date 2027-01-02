@@ -2,13 +2,34 @@ import { ShieldError } from "../errors";
 import { type HardenOptions, harden } from "../harden";
 import { isRecord } from "../type-guards";
 import {
+  type AnyMessage,
+  externalUnits,
+  isTextPart,
+  toolContext,
+  turnRole,
+} from "./ai-sdk-scan";
+import {
+  isUIConversation,
+  isUIMessage,
+  uiMessageUnits,
+  uiText,
+  uiTurnRole,
+} from "./ai-sdk-ui";
+import {
   createShield,
-  type InputGuard,
-  jsonText,
   type OutputGuard,
-  type ShieldProviderOptions,
+  type ShieldHistoryOptions,
 } from "./guard";
-import { extractOpenAIContentText } from "./shared";
+import type { InputGuard } from "./input-guard";
+import {
+  contentView,
+  latestTurnStart,
+  messageUnit,
+  requestSignal,
+  type ScanUnit,
+  systemUnit,
+} from "./input-scan";
+import { extractOpenAIContentText, str } from "./shared";
 import {
   type ChunkedSanitizer,
   type ChunkResult,
@@ -16,7 +37,7 @@ import {
   createChunkedSanitizer,
 } from "./streaming";
 
-export interface ShieldAISdkOptions extends ShieldProviderOptions {}
+export interface ShieldAISdkOptions extends ShieldHistoryOptions {}
 
 interface MessagePart {
   type: string;
@@ -79,107 +100,168 @@ function hardenSystem(
   return text ? [{ type: "text", text: harden(text, options) }] : system;
 }
 
-/** Every message, whether in `messages` or in `prompt`. */
-function paramMessages(params: AISdkParams): Message[] {
-  const promptItems = Array.isArray(params.prompt) ? params.prompt : [];
-  return [...(params.messages ?? []), ...promptItems.filter(isMessage)];
+interface Conversation {
+  units: ScanUnit[];
+  rewritten: (index: number) => AnyMessage;
 }
 
-/** `prompt` and every user message, whether in `messages` or in `prompt`. */
-function extractUserInputs(params: AISdkParams): string[] {
+/**
+ * The units of a conversation: user text first, then files and tool
+ * results. `separate` checks each text part on its own, as the language
+ * model middleware does. Otherwise AI SDK 4 UI messages are read too.
+ */
+function conversationUnits(
+  messages: readonly AnyMessage[],
+  tools: boolean,
+  separate: boolean,
+  params: unknown
+): Conversation {
+  const ui = !separate && isUIConversation(messages);
+  const turn = latestTurnStart(messages.map(ui ? uiTurnRole : turnRole));
+  const context = tools ? toolContext(messages, params) : undefined;
+  const copies = new Map<number, AnyMessage>();
+  const users: ScanUnit[] = [];
+  const external: ScanUnit[] = [];
+  for (const [index, message] of messages.entries()) {
+    if (ui && isUIMessage(message)) {
+      const found = uiMessageUnits(
+        {
+          get: () => copies.get(index) ?? message,
+          set: (next) => {
+            copies.set(index, next);
+          },
+        },
+        index,
+        turn,
+        context && { tools: context, params }
+      );
+      users.push(...found.users);
+      external.push(...found.external);
+      continue;
+    }
+    const view = contentView<unknown>(
+      message.content,
+      (content) => copies.set(index, { ...message, content }),
+      isTextPart,
+      message
+    );
+    if (message.role === "user") {
+      const unit = messageUnit("user", view, index, turn, { separator: " " });
+      users.push(
+        ...(separate
+          ? unit.parts.map((part) => ({ ...unit, parts: [part] }))
+          : [unit])
+      );
+    }
+    if (context && view.content) {
+      external.push(
+        ...externalUnits(message, view.content, context, {
+          index,
+          commit: view.commit,
+        })
+      );
+    }
+  }
+  return {
+    units: [...users, ...external],
+    rewritten: (index) => copies.get(index) ?? messages[index],
+  };
+}
+
+function systemText(system: AISdkParams["system"]): string {
+  if (typeof system === "string") {
+    return system;
+  }
+  if (Array.isArray(system)) {
+    return system
+      .map((item) =>
+        isMessage(item) ? str(item.content) : isTextPart(item) && item.text
+      )
+      .filter(Boolean)
+      .join("\n");
+  }
+  return (system && str(system.content)) ?? "";
+}
+
+/** The units of `params`, and `params` with any redactions applied. */
+function paramUnits(
+  params: AISdkParams,
+  input: InputGuard
+): { units: ScanUnit[]; apply: <P extends AISdkParams>(params: P) => P } {
   const { prompt } = params;
+  const listed = params.messages ?? [];
   const promptItems = Array.isArray(prompt) ? prompt : [];
-  return [
+  const inPrompt = promptItems.filter(isMessage);
+  const messages = [...listed, ...inPrompt];
+  const promptText =
     typeof prompt === "string"
       ? prompt
       : extractOpenAIContentText(
           promptItems.filter((p): p is MessagePart => !isMessage(p))
-        ),
-    ...paramMessages(params)
-      .filter((m) => m.role === "user")
-      .map((m) => extractOpenAIContentText(m.content)),
-  ];
+        );
+  const { units, rewritten } = conversationUnits(
+    messages,
+    input.tool,
+    false,
+    params
+  );
+  const instructions = input.system
+    ? systemUnit(
+        [
+          systemText(params.system),
+          systemText(params.instructions),
+          ...messages.filter((m) => m.role === "system").map((m) => uiText(m)),
+        ]
+          .filter(Boolean)
+          .join("\n")
+      )
+    : [];
+
+  const apply = <P extends AISdkParams>(next: P): P => {
+    if (messages.every((m, i) => rewritten(i) === m)) {
+      return next;
+    }
+    let at = listed.length;
+    return {
+      ...next,
+      ...(params.messages
+        ? { messages: listed.map((_, i) => rewritten(i)) }
+        : {}),
+      ...(inPrompt.length > 0
+        ? {
+            prompt: promptItems.map((item) =>
+              isMessage(item) ? rewritten(at++) : item
+            ),
+          }
+        : {}),
+    };
+  };
+  return {
+    units: [
+      ...instructions,
+      {
+        source: "user",
+        kind: "message",
+        parts: promptText ? [{ text: promptText, part: prompt }] : [],
+      },
+      ...units,
+    ],
+    apply,
+  };
 }
 
-/**
- * Text of a `tool-result` part. AI SDK 5 and later carry it in `output`,
- * typed as text, JSON, an error, or content parts; AI SDK 4 in `result`.
- */
-function toolResultText(part: Record<string, unknown>): string {
-  const { output } = part;
-  if (isRecord(output) && typeof output.type === "string") {
-    const { type, value } = output;
-    if (type === "text" || type === "error-text") {
-      return typeof value === "string" ? value : "";
-    }
-    if (type === "json" || type === "error-json") {
-      return jsonText(value);
-    }
-    if (type === "content" && Array.isArray(value)) {
-      return value
-        .filter(
-          (p): p is { type: string; text: string } =>
-            isRecord(p) && p.type === "text" && typeof p.text === "string"
-        )
-        .map((p) => p.text)
-        .join("\n");
-    }
-    return "";
-  }
-  if ("result" in part) {
-    return typeof part.result === "string"
-      ? part.result
-      : jsonText(part.result);
-  }
-  return "";
-}
-
-/** Text of every tool result in `messages`, in any role. */
-function toolResultTexts(messages: Array<{ content: unknown }>): string[] {
-  const texts: string[] = [];
-  for (const message of messages) {
-    if (!Array.isArray(message.content)) {
-      continue;
-    }
-    for (const part of message.content) {
-      if (isRecord(part) && part.type === "tool-result") {
-        texts.push(toolResultText(part));
-      }
-    }
-  }
-  return texts;
-}
-
-function checkParams(params: AISdkParams, input: InputGuard): void {
-  for (const text of extractUserInputs(params)) {
-    input.checkSync(text, "user");
-  }
-  if (input.tool) {
-    for (const text of toolResultTexts(paramMessages(params))) {
-      input.checkSync(text, "tool");
-    }
-  }
-}
-
-async function checkParamsAsync(
-  params: AISdkParams,
+function hasAsyncDetection(
+  options: ShieldAISdkOptions,
   input: InputGuard
-): Promise<void> {
-  for (const text of extractUserInputs(params)) {
-    await input.check(text, "user");
-  }
-  if (input.tool) {
-    for (const text of toolResultTexts(paramMessages(params))) {
-      await input.check(text, "tool");
-    }
-  }
-}
-
-function hasAsyncDetection(options: ShieldAISdkOptions): boolean {
-  return [options.detect, options.scanToolResults].some(
-    (value) =>
-      typeof value === "object" &&
-      Boolean(value.secondaryDetector || value.escalate)
+): boolean {
+  return (
+    input.redact ||
+    input.loadsFiles ||
+    [options.detect, options.scanToolResults].some(
+      (value) =>
+        typeof value === "object" &&
+        Boolean(value.secondaryDetector || value.escalate)
+    )
   );
 }
 
@@ -203,20 +285,21 @@ export function shieldMiddleware(options: ShieldAISdkOptions = {}) {
   const shield = createShield(options);
   return {
     wrapParams<P extends AISdkParams>(params: P): P {
-      if (hasAsyncDetection(options)) {
+      if (hasAsyncDetection(options, shield.input)) {
         throw new ShieldError(
-          "Use wrapParamsAsync for hosted or asynchronous detection.",
+          "Use wrapParamsAsync for hosted or asynchronous detection, history redaction, and loadFileText.",
           "ASYNC_DETECTION_REQUIRES_AWAIT"
         );
       }
-      checkParams(params, shield.input);
+      shield.input.scanSync(paramUnits(params, shield.input).units);
 
       return withHardenedSystem(params, shield.harden);
     },
 
     async wrapParamsAsync<P extends AISdkParams>(params: P): Promise<P> {
-      await checkParamsAsync(params, shield.input);
-      return withHardenedSystem(params, shield.harden);
+      const { units, apply } = paramUnits(params, shield.input);
+      await shield.input.begin(requestSignal(params), true).scan(units);
+      return apply(withHardenedSystem(params, shield.harden));
     },
 
     /** Redacts prompt leaks and output findings from `text`. */
@@ -308,27 +391,6 @@ function extractSystemFromPrompt(prompt: PromptMessage[]): string {
     )
     .map((m) => m.content)
     .join("\n");
-}
-
-/** Extract user text from AI SDK internal prompt format. */
-function extractUserTextFromPrompt(prompt: PromptMessage[]): string[] {
-  return prompt
-    .filter((m) => m.role === "user")
-    .flatMap((m) => {
-      const c = m.content;
-      if (Array.isArray(c)) {
-        return c
-          .filter(
-            (p): p is { type: string; text: string } =>
-              p &&
-              typeof p === "object" &&
-              p.type === "text" &&
-              typeof (p as { text?: unknown }).text === "string"
-          )
-          .map((p) => p.text);
-      }
-      return [];
-    });
 }
 
 /**
@@ -677,20 +739,30 @@ export function shieldLanguageModelMiddleware(
     specificationVersion: "v3",
 
     transformParams: async ({ params }) => {
-      for (const text of extractUserTextFromPrompt(params.prompt)) {
-        await shield.input.check(text, "user");
-      }
-      if (shield.input.tool) {
-        for (const text of toolResultTexts(params.prompt)) {
-          await shield.input.check(text, "tool");
-        }
-      }
+      const { input } = shield;
+      const { units, rewritten } = conversationUnits(
+        params.prompt,
+        input.tool,
+        true,
+        params
+      );
+      await input
+        .begin(requestSignal(params), true)
+        .scan([
+          ...(input.system
+            ? systemUnit(extractSystemFromPrompt(params.prompt))
+            : []),
+          ...units,
+        ]);
+      const checked = params.prompt.some((msg, i) => rewritten(i) !== msg)
+        ? params.prompt.map((_, i) => rewritten(i) as PromptMessage)
+        : params.prompt;
 
       const hardenOptions = shield.harden;
       const prompt =
         hardenOptions === false
-          ? params.prompt
-          : params.prompt.map((msg) =>
+          ? checked
+          : checked.map((msg) =>
               msg.role === "system" && typeof msg.content === "string"
                 ? { ...msg, content: harden(msg.content, hardenOptions) }
                 : msg

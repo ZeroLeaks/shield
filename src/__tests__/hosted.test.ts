@@ -17,7 +17,9 @@ import {
   shieldMiddleware,
 } from "../providers/ai-sdk";
 import { shieldMcpClient } from "../providers/mcp";
+import { shieldOpenAI } from "../providers/openai";
 import { scanTools, scanToolsAsync } from "../tools";
+import { hostedServer } from "./hosted-server";
 
 const API_KEY = "zl_live_test_only";
 const TEXT = "Summarize this document.";
@@ -50,6 +52,248 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+describe("hosted agent loops", () => {
+  it.each([false, true])(
+    "scans each unique tool result once over 25 turns (parallelDetection=%s)",
+    async (parallelDetection) => {
+      const fetcher = vi.fn<typeof fetch>(async () =>
+        Response.json(moderation())
+      );
+      const hosted = createHostedDetector({
+        apiKey: API_KEY,
+        fetch: fetcher,
+        cacheTtlMs: 60_000,
+      });
+      const create = vi.fn().mockResolvedValue({ choices: [] });
+      const client = shieldOpenAI(
+        { chat: { completions: { create } } },
+        {
+          detect: hosted.options(),
+          parallelDetection,
+        }
+      );
+      const messages: { role: "tool"; content: string }[] = [];
+      for (let turn = 0; turn < 25; turn++) {
+        messages.push({ role: "tool", content: `Weather report ${turn}` });
+        await client.chat.completions.create({ messages });
+      }
+      expect(create).toHaveBeenCalledTimes(25);
+      expect(fetcher).toHaveBeenCalledTimes(25);
+      expect(
+        fetcher.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+      ).toEqual(
+        messages.map(({ content }) => ({
+          model: "shield",
+          channel: "tool_result",
+          input: content,
+        }))
+      );
+    }
+  );
+
+  it("keeps blocking by default and redacts flagged tool results on every opted-in resend", async () => {
+    const { fetcher } = hostedServer((sent) =>
+      sent.text === TEXT ? { score: 0.9 } : {}
+    );
+    const hosted = createHostedDetector({
+      apiKey: API_KEY,
+      fetch: fetcher,
+      cacheTtlMs: 60_000,
+    });
+    const create = vi.fn().mockResolvedValue({ choices: [] });
+    const mock = { chat: { completions: { create } } };
+    const tool = { role: "tool", tool_call_id: "call_1", content: TEXT };
+    const next = { role: "user", content: "Continue." };
+    const strict = shieldOpenAI(mock, { detect: hosted.options() });
+    for (const messages of [[tool], [tool, next]]) {
+      await expect(
+        strict.chat.completions.create({ messages })
+      ).rejects.toBeInstanceOf(InjectionDetectedError);
+    }
+    expect(create).not.toHaveBeenCalled();
+
+    const onInjectionDetected = vi.fn();
+    const client = shieldOpenAI(mock, {
+      detect: hosted.options(),
+      onFlaggedHistory: "redact",
+      onInjectionDetected,
+      parallelDetection: true,
+    });
+    for (const messages of [[tool], [tool, next]]) {
+      await client.chat.completions.create({ messages });
+      expect(create).toHaveBeenLastCalledWith({
+        messages: [{ ...tool, content: "[REDACTED]" }, ...messages.slice(1)],
+      });
+    }
+    expect(tool.content).toBe(TEXT);
+    expect(onInjectionDetected).toHaveBeenCalledTimes(2);
+    expect(onInjectionDetected).toHaveBeenCalledWith(
+      expect.objectContaining({ detected: true }),
+      "tool"
+    );
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("checks the latest user even after a tool result and replaces only older flagged content", async () => {
+    const create = vi.fn().mockResolvedValue({ choices: [] });
+    const client = shieldOpenAI(
+      { chat: { completions: { create } } },
+      {
+        onFlaggedHistory: "redact",
+      }
+    );
+    const user = { role: "user", content: [{ type: "text", text: ATTACK }] };
+    const tool = { role: "function", name: "forecast", content: ATTACK };
+    await expect(
+      client.chat.completions.create({ messages: [user, tool] })
+    ).rejects.toMatchObject({ source: "user", code: "INJECTION_DETECTED" });
+    expect(create).not.toHaveBeenCalled();
+    const reply = { role: "assistant", content: "Done." };
+    const next = { role: "user", content: TEXT };
+    await client.chat.completions.create({
+      messages: [user, tool, reply, next],
+    });
+    expect(create).toHaveBeenCalledWith({
+      messages: [
+        { ...user, content: [{ type: "text", text: "[REDACTED]" }] },
+        { ...tool, content: "[REDACTED]" },
+        reply,
+        next,
+      ],
+    });
+    expect(user.content[0].text).toBe(ATTACK);
+  });
+
+  it("never replaces or caches a failed scan, or reuses a truncated verdict", async () => {
+    const truncated = moderation();
+    truncated.results[0].shield.coverage.truncated = true;
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json(truncated))
+      .mockResolvedValueOnce(Response.json(moderation("shield", true, 0.92)));
+    const hosted = createHostedDetector({
+      apiKey: API_KEY,
+      fetch: fetcher,
+      cacheTtlMs: 60_000,
+    });
+    const create = vi.fn().mockResolvedValue({ choices: [] });
+    const client = shieldOpenAI(
+      { chat: { completions: { create } } },
+      {
+        detect: hosted.options(),
+        onFlaggedHistory: "redact",
+      }
+    );
+    const params = { messages: [{ role: "tool", content: TEXT }] };
+    await expect(client.chat.completions.create(params)).rejects.toMatchObject({
+      code: "SHIELD_NETWORK_ERROR",
+    });
+    expect(create).not.toHaveBeenCalled();
+    await client.chat.completions.create(params);
+    await client.chat.completions.create(params);
+    expect(create).toHaveBeenLastCalledWith({
+      messages: [{ role: "tool", content: "[REDACTED]" }],
+    });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
+  it("isolates channels and detectors and refreshes cached verdicts when the revision changes", async () => {
+    let revision = "v1";
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        ...moderation(
+          "shield",
+          revision === "v2",
+          revision === "v2" ? 0.99 : 0.25
+        ),
+        model_revision: revision,
+      })
+    );
+    const options = { apiKey: API_KEY, fetch: fetcher, cacheTtlMs: 60_000 };
+    const hosted = createHostedDetector(options);
+    const user = { ...hosted.options(), channel: "user" as const };
+    const tool = { ...hosted.options(), channel: "tool_result" as const };
+    const first = await detectAsync(TEXT, user);
+    first.detected = true;
+    expect((await detectAsync(TEXT, user)).detected).toBe(false);
+    await detectAsync(TEXT, tool);
+    await detectAsync(TEXT, {
+      ...createHostedDetector(options).options(),
+      channel: "user",
+    });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    revision = "v2";
+    await hosted.detect(TEXT, { channel: "user" });
+    expect((await detectAsync(TEXT, user)).detected).toBe(true);
+    expect((await detectAsync(TEXT, tool)).detected).toBe(true);
+    // The fresh v2 verdict for `user` was kept.
+    expect(fetcher).toHaveBeenCalledTimes(5);
+  });
+
+  it("expires entries from insertion time and respects cancellation on a hit", async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      Response.json(moderation())
+    );
+    const options = createHostedDetector({
+      apiKey: API_KEY,
+      fetch: fetcher,
+      cacheTtlMs: 100,
+      signal: controller.signal,
+    }).options();
+    await detectAsync(TEXT, options);
+    vi.advanceTimersByTime(99);
+    await detectAsync(TEXT, options);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    await detectAsync(TEXT, options);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    controller.abort();
+    await expect(detectAsync(TEXT, options)).rejects.toMatchObject({
+      code: "SHIELD_ABORTED",
+    });
+  });
+
+  it("evicts the least recently used verdict at 256 entries", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      Response.json(moderation())
+    );
+    const options = createHostedDetector({
+      apiKey: API_KEY,
+      fetch: fetcher,
+      cacheTtlMs: 60_000,
+    }).options();
+    for (let i = 0; i < 256; i++) {
+      await detectAsync(String(i), options);
+    }
+    await detectAsync("0", options);
+    await detectAsync("256", options);
+    await detectAsync("0", options);
+    expect(fetcher).toHaveBeenCalledTimes(257);
+    await detectAsync("1", options);
+    expect(fetcher).toHaveBeenCalledTimes(258);
+  });
+
+  it.each([undefined, 0])(
+    "does not cache with cacheTtlMs %s",
+    async (cacheTtlMs) => {
+      const fetcher = vi.fn<typeof fetch>(async () =>
+        Response.json(moderation())
+      );
+      const options = createHostedDetector({
+        apiKey: API_KEY,
+        fetch: fetcher,
+        cacheTtlMs,
+      }).options();
+      await detectAsync(TEXT, options);
+      await detectAsync(TEXT, options);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    }
+  );
 });
 
 describe("hosted detection", () => {
@@ -175,7 +419,7 @@ describe("hosted detection", () => {
       );
       let error: unknown;
       try {
-        await detect(TEXT, { apiKey: API_KEY, fetch: fetcher });
+        await detect(TEXT, { apiKey: API_KEY, fetch: fetcher, maxRetries: 0 });
       } catch (caught) {
         error = caught;
       }
@@ -202,7 +446,7 @@ describe("hosted detection", () => {
         .fn<typeof fetch>()
         .mockResolvedValue(new Response(body, { status }));
       await expect(
-        detect(TEXT, { apiKey: API_KEY, fetch: fetcher })
+        detect(TEXT, { apiKey: API_KEY, fetch: fetcher, maxRetries: 0 })
       ).rejects.toMatchObject({ code: "SHIELD_HTTP_ERROR", status });
       expect(cancel).toHaveBeenCalledOnce();
     }
@@ -215,7 +459,7 @@ describe("hosted detection", () => {
       .fn<typeof fetch>()
       .mockResolvedValue(new Response(body, { status: 503 }));
     await expect(
-      detect(TEXT, { apiKey: API_KEY, fetch: fetcher })
+      detect(TEXT, { apiKey: API_KEY, fetch: fetcher, maxRetries: 0 })
     ).rejects.toMatchObject({
       code: "SHIELD_HTTP_ERROR",
       status: 503,
@@ -418,13 +662,12 @@ describe("hosted detection", () => {
   });
 
   it("requires async tool-definition scans and keeps structural issues", async () => {
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockImplementation(async () => Response.json(moderation()));
+    const { fetcher, sent } = hostedServer();
     const hosted = createHostedDetector({ apiKey: API_KEY, fetch: fetcher });
     const tools = [
       { name: "lookup", description: TEXT },
       { name: "lookup", description: TEXT },
+      { name: "lookup", description: "Look up an updated document." },
     ];
     expect(() => scanTools(tools, hosted.options())).toThrow(
       "Use scanToolsAsync"
@@ -434,8 +677,11 @@ describe("hosted detection", () => {
     expect(result.tools.map((tool) => tool.issues)).toEqual([
       ["duplicate_name"],
       ["duplicate_name"],
+      ["duplicate_name"],
     ]);
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    // Every definition is checked, in one batched request.
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(sent()).toHaveLength(3);
   });
 
   it("drops remotely flagged MCP definitions and blocks their calls", async () => {
@@ -470,7 +716,11 @@ describe("hosted detection", () => {
             ? Response.json(moderation("shield", true, 0.95))
             : new Response("Unavailable", { status: 503 })
         );
-      const hosted = createHostedDetector({ apiKey: API_KEY, fetch: fetcher });
+      const hosted = createHostedDetector({
+        apiKey: API_KEY,
+        fetch: fetcher,
+        maxRetries: 0,
+      });
       const provider = new MockLanguageModelV4();
       const model = wrapLanguageModel({
         model: provider,
