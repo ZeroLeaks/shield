@@ -5,16 +5,42 @@
 
 import { type HardenOptions, harden } from "../harden";
 import { isRecord } from "../type-guards";
+import { derivedPart, fieldOf, type Holder, holderAt } from "./content-blocks";
 import {
   callProvider,
   createShield,
   endWhenSettled,
-  type InputScope,
+  jsonText,
   type OutputGuard,
-  type ShieldProviderOptions,
+  type ShieldHistoryOptions,
   whenSettled,
 } from "./guard";
-import { hardenTextItems, withOverrides } from "./shared";
+import type { InputScope } from "./input-guard";
+import {
+  assistantTurn,
+  attachments,
+  callNames,
+  contentView,
+  fileUnit,
+  latestTurnStart,
+  messageUnit,
+  REDACTED,
+  requestSignal,
+  type ScanPart,
+  type ScanUnit,
+  systemUnit,
+  type TurnRole,
+  userTurn,
+} from "./input-scan";
+import {
+  dataUrlText,
+  fileText,
+  hardenTextItems,
+  joined,
+  list,
+  str,
+  withOverrides,
+} from "./shared";
 import {
   chunkedReplay,
   createSlotSanitizer,
@@ -24,7 +50,7 @@ import {
   type TextSlot,
 } from "./streaming";
 
-export interface ShieldMistralOptions extends ShieldProviderOptions {}
+export interface ShieldMistralOptions extends ShieldHistoryOptions {}
 
 interface ContentChunk {
   type?: string;
@@ -120,17 +146,145 @@ function hardenSystemMessages(
   }
 }
 
-async function checkMessages(
-  messages: Message[],
-  input: InputScope
-): Promise<void> {
-  for (const message of messages) {
-    if (message?.role === "user") {
-      await input.check(contentText(message.content), "user");
-    } else if (message?.role === "tool") {
-      await input.check(contentText(message.content), "tool");
+function inner(holder: Holder, field: string): Holder {
+  return {
+    get: () => holder.get()[field] as Record<string, unknown>,
+    set: (next) => holder.set({ ...holder.get(), [field]: next }),
+  };
+}
+
+/** Text inside a `resource` chunk, in the chat shape or the MCP shape. */
+function resourceParts(holder: Holder): ScanPart[] {
+  const chunk = holder.get();
+  if (isTextChunk(chunk.content)) {
+    return fieldOf(inner(holder, "content"), "text", "resource");
+  }
+  const { resource } = chunk;
+  if (!isRecord(resource)) {
+    return [];
+  }
+  if (typeof resource.text === "string") {
+    return fieldOf(inner(holder, "resource"), "text", "resource");
+  }
+  const { blob, ...rest } = resource;
+  return derivedPart(
+    holder,
+    fileText(blob, resource.mimeType ?? resource.mime_type),
+    (current) => ({ ...current, resource: { ...rest, text: REDACTED } })
+  );
+}
+
+/** What a `resource_link` chunk says about its resource. */
+function linkParts(holder: Holder): ScanPart[] {
+  const { title, description, metadata } = holder.get();
+  return derivedPart(
+    holder,
+    joined([str(title) ?? "", str(description) ?? "", jsonText(metadata)]),
+    () => ({ type: "text", text: REDACTED })
+  );
+}
+
+function chunkUnits(
+  holder: Holder,
+  where: Pick<ScanUnit, "index" | "toolName" | "commit"> & {
+    kind: "document" | "tool_result";
+  }
+): ScanUnit[] {
+  const chunk = holder.get();
+  if (chunk.type === "resource" || chunk.type === "resource_link") {
+    return [
+      {
+        ...where,
+        source: "tool",
+        history: true,
+        parts: attachments(
+          chunk.type === "resource" ? resourceParts(holder) : linkParts(holder)
+        ),
+      },
+    ];
+  }
+  const url = str(chunk.documentUrl ?? chunk.document_url);
+  const fileId = str(chunk.fileId ?? chunk.file_id);
+  if (!(url || fileId)) {
+    return [];
+  }
+  const filename = str(chunk.documentName ?? chunk.document_name);
+  return fileUnit(
+    dataUrlText(url, filename),
+    { url, fileId, filename, part: chunk },
+    () => holder.set({ type: "text", text: REDACTED }),
+    { ...where, history: true, partType: str(chunk.type) }
+  );
+}
+
+function rememberCalls(
+  message: Message,
+  names: ReturnType<typeof callNames>
+): void {
+  for (const call of list(message.toolCalls ?? message.tool_calls)) {
+    if (isRecord(call) && isRecord(call.function)) {
+      names.add(call.id, call.function.name);
     }
   }
+}
+
+function turnRole(message: Message): TurnRole {
+  if (message?.role === "assistant") {
+    return assistantTurn(
+      list(message.toolCalls ?? message.tool_calls).length > 0
+    );
+  }
+  return message?.role === "user"
+    ? userTurn(contentText(message.content))
+    : "other";
+}
+
+function messageUnits(messages: Message[]): ScanUnit[] {
+  const turn = latestTurnStart(messages.map(turnRole));
+  const names = callNames();
+  return messages.flatMap((message, index) => {
+    const role = message?.role;
+    if (role === "assistant") {
+      rememberCalls(message, names);
+    }
+    if (role !== "user" && role !== "tool") {
+      return [];
+    }
+    const toolName =
+      role === "tool"
+        ? (str(message.name) ??
+          names.get(message.toolCallId ?? message.tool_call_id))
+        : undefined;
+    const view = contentView<Message["content"]>(
+      message.content,
+      (next) => {
+        message.content = next;
+      },
+      isTextChunk,
+      message
+    );
+    const { content, commit } = view;
+    const extra = content
+      ? content.value().flatMap((chunk, i) =>
+          isRecord(chunk) && !isTextChunk(chunk)
+            ? chunkUnits(holderAt(content, i), {
+                index,
+                toolName,
+                commit,
+                kind: role === "tool" ? "tool_result" : "document",
+              })
+            : []
+        )
+      : [];
+    return [messageUnit(role, view, index, turn, { toolName }), ...extra];
+  });
+}
+
+function signalOf(requestOptions: unknown): AbortSignal | undefined {
+  return requestSignal(
+    requestOptions,
+    isRecord(requestOptions) ? requestOptions.fetchOptions : undefined
+  );
 }
 
 /** The text of a message's content, as slots under `key`. */
@@ -348,16 +502,25 @@ export function shieldMistral<
       options.systemPrompt ??
       ((system && contentText(system.content)) || undefined);
     if (messages) {
+      const instructions = shield.input.system
+        ? systemUnit(
+            messages
+              .filter((m) => m?.role === "system")
+              .map((m) => contentText(m.content))
+              .filter(Boolean)
+              .join("\n")
+          )
+        : [];
       if (shield.harden) {
         hardenSystemMessages(messages, shield.harden);
       }
-      await checkMessages(messages, scope);
+      await scope.scan([...instructions, ...messageUnits(messages)]);
     }
     return { params, systemPrompt };
   };
 
   const complete: Method = async (request, ...rest) => {
-    const scope = shield.input.begin();
+    const scope = shield.input.begin(signalOf(rest[0]));
     const { params, systemPrompt } = await prepare(request, scope);
     const response = await callProvider(scope, () =>
       chat.complete(params, ...rest)
@@ -370,7 +533,7 @@ export function shieldMistral<
   };
 
   const stream: Method = async (request, ...rest) => {
-    const scope = shield.input.begin();
+    const scope = shield.input.begin(signalOf(rest[0]));
     const { params, systemPrompt } = await prepare(request, scope);
     const events = await callProvider(scope, () =>
       chat.stream(params, ...rest)

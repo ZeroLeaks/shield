@@ -1,3 +1,4 @@
+import type { ShieldChannel } from "./channels";
 import type { OutputFinding } from "./output";
 import type {
   SchemaViolation,
@@ -23,8 +24,17 @@ export class InjectionDetectedError extends ShieldError {
   readonly categories: string[];
   /** Set by the provider wrappers. */
   readonly source?: InjectionSource;
+  /** The channel the text was checked under. Set by the provider wrappers. */
+  readonly channel?: ShieldChannel;
+  /** The detection score, 0 to 1, when the detector reported one. */
+  readonly score?: number;
 
-  constructor(risk: string, categories: string[], source?: InjectionSource) {
+  constructor(
+    risk: string,
+    categories: string[],
+    source?: InjectionSource,
+    details?: InjectionDetails
+  ) {
     super(
       `Prompt injection detected${source === "tool" ? " in a tool result" : ""} (${risk} risk): ${categories.join(", ")}`,
       "INJECTION_DETECTED"
@@ -35,7 +45,19 @@ export class InjectionDetectedError extends ShieldError {
     if (source) {
       this.source = source;
     }
+    if (details?.channel !== undefined) {
+      this.channel = details.channel;
+    }
+    if (details?.score !== undefined) {
+      this.score = details.score;
+    }
   }
+}
+
+/** Optional metadata on an `InjectionDetectedError`. */
+export interface InjectionDetails {
+  channel?: ShieldChannel;
+  score?: number;
 }
 
 export class LeakDetectedError extends ShieldError {

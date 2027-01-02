@@ -1,5 +1,5 @@
 import type { ModelDetectorOptions, ModelScoreDetails } from "../model";
-import { isRecord as record } from "../type-guards";
+import { isProbability, isRecord as record } from "../type-guards";
 
 /**
  * Why a model worker stopped for good. `stall` and `tokenizer` come from its
@@ -66,15 +66,6 @@ function identifier(value: unknown): value is number {
 /** Texts scored at most by one `scoreMany` command. */
 export const MAX_SCORE_MANY_INPUTS = 256;
 
-function probability(value: unknown): value is number {
-  return (
-    typeof value === "number" &&
-    Number.isFinite(value) &&
-    value >= 0 &&
-    value <= 1
-  );
-}
-
 function scoreDetails(value: unknown): value is ModelScoreDetails {
   if (!(record(value) && record(value.coverage))) {
     return false;
@@ -116,7 +107,7 @@ export function isWorkerEvent(value: unknown): value is WorkerEvent {
         identifier(value.id) &&
         Array.isArray(value.scores) &&
         value.scores.length <= MAX_SCORE_MANY_INPUTS &&
-        value.scores.every(probability)
+        value.scores.every(isProbability)
       );
     case "error":
       return (

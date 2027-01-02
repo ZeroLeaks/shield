@@ -4,13 +4,38 @@ import {
   callProvider,
   createShield,
   endWhenSettled,
-  type InputScope,
+  jsonText,
   type OutputGuard,
-  type ShieldProviderOptions,
+  type ShieldHistoryOptions,
   whenSettled,
 } from "./guard";
+import {
+  assistantTurn,
+  callNames,
+  clientAbort,
+  contentView,
+  fileUnit,
+  latestTurnStart,
+  messageUnit,
+  REDACTED,
+  requestSignal,
+  type ScanPart,
+  type ScanUnit,
+  type Slots,
+  slots,
+  stringPart,
+  systemUnit,
+  type TurnRole,
+  userTurn,
+} from "./input-scan";
 import { shieldResponsesCreate } from "./openai-responses";
-import { extractOpenAIContentText, withOverrides } from "./shared";
+import {
+  extractOpenAIContentText,
+  fileText,
+  list,
+  str,
+  withOverrides,
+} from "./shared";
 import {
   chunkString,
   createSlotSanitizer,
@@ -19,7 +44,7 @@ import {
   type TextSlot,
 } from "./streaming";
 
-export interface ShieldOpenAIOptions extends ShieldProviderOptions {}
+export interface ShieldOpenAIOptions extends ShieldHistoryOptions {}
 
 interface ContentPart {
   type: string;
@@ -28,6 +53,10 @@ interface ContentPart {
 interface ChatMessage {
   role: string;
   content?: string | ContentPart[] | null;
+  name?: unknown;
+  tool_call_id?: unknown;
+  tool_calls?: unknown;
+  function_call?: unknown;
 }
 interface ChatCompletionParams {
   messages?: ChatMessage[];
@@ -104,17 +133,165 @@ function hardenMessages(
   }
 }
 
-async function checkMessages(
-  messages: ChatMessage[],
-  input: InputScope
-): Promise<void> {
-  for (const msg of messages) {
-    if (msg.role === "user") {
-      await input.check(extractOpenAIContentText(msg.content), "user");
-    } else if (msg.role === "tool" || msg.role === "function") {
-      await input.check(extractOpenAIContentText(msg.content), "tool");
+const isTextPart = (part: unknown): boolean =>
+  isRecord(part) && part.type === "text" && typeof part.text === "string";
+
+type CallNames = ReturnType<typeof callNames>;
+
+/** Records the tool behind each call ID an assistant message made. */
+function rememberCalls(message: ChatMessage, names: CallNames): void {
+  for (const call of list(message.tool_calls)) {
+    if (isRecord(call)) {
+      const target = isRecord(call.function) ? call.function : call.custom;
+      names.add(call.id, isRecord(target) ? target.name : undefined);
     }
   }
+}
+
+function turnRole(message: ChatMessage): TurnRole {
+  if (message.role === "assistant") {
+    return assistantTurn(
+      list(message.tool_calls).length > 0 || isRecord(message.function_call)
+    );
+  }
+  return message.role === "user"
+    ? userTurn(extractOpenAIContentText(message.content))
+    : "other";
+}
+
+type PartPlace = Pick<ScanUnit, "index" | "toolName" | "commit"> & {
+  kind: "document" | "tool_result";
+};
+
+/** Groq's `document` part: JSON the model reads inside a message. */
+function documentPartUnits(
+  part: Record<string, unknown>,
+  document: Record<string, unknown>,
+  replace: (next: unknown) => void,
+  where: PartPlace
+): ScanUnit[] {
+  const parts = stringPart(
+    jsonText(document.data),
+    (text) =>
+      replace({ ...part, document: { ...document, data: { content: text } } }),
+    part,
+    "document"
+  );
+  return parts.length > 0
+    ? [{ ...where, source: "tool", parts, history: true }]
+    : [];
+}
+
+function fileUnits(content: Slots<unknown>, where: PartPlace): ScanUnit[] {
+  return content.value().flatMap((part: unknown, i) => {
+    if (isRecord(part) && part.type === "document" && isRecord(part.document)) {
+      return documentPartUnits(
+        part,
+        part.document,
+        (next) => content.set(i, next),
+        where
+      );
+    }
+    if (!(isRecord(part) && part.type === "file" && isRecord(part.file))) {
+      return [];
+    }
+    const { file } = part;
+    const filename = str(file.filename);
+    return fileUnit(
+      fileText(file.file_data, undefined, filename),
+      { fileId: str(file.file_id), filename, part },
+      () => content.set(i, { type: "text", text: REDACTED }),
+      { ...where, history: true, partType: "file" }
+    );
+  });
+}
+
+const CHECKED_ROLES = new Map<string, "user" | "tool">([
+  ["user", "user"],
+  ["tool", "tool"],
+  ["function", "tool"],
+]);
+
+function messageUnits(messages: ChatMessage[]): ScanUnit[] {
+  const turn = latestTurnStart(messages.map(turnRole));
+  const names = callNames();
+  return messages.flatMap((msg, index) => {
+    if (msg.role === "assistant") {
+      rememberCalls(msg, names);
+    }
+    const source = CHECKED_ROLES.get(msg.role);
+    if (!source) {
+      return [];
+    }
+    const toolName =
+      source === "tool"
+        ? (names.get(msg.tool_call_id) ?? str(msg.name))
+        : undefined;
+    const view = contentView<ChatMessage["content"]>(
+      msg.content,
+      (next) => {
+        msg.content = next;
+      },
+      isTextPart,
+      msg
+    );
+    return [
+      messageUnit(source, view, index, turn, { separator: " ", toolName }),
+      ...(view.content
+        ? fileUnits(view.content, {
+            index,
+            toolName,
+            commit: view.commit,
+            kind: source === "tool" ? "tool_result" : "document",
+          })
+        : []),
+    ];
+  });
+}
+
+/** Groq's `documents`: text or JSON the model reads beside the messages. */
+function documentUnits(params: ChatCompletionParams): ScanUnit[] {
+  if (!Array.isArray(params.documents)) {
+    return [];
+  }
+  const documents = slots<unknown>(params.documents);
+  const units: ScanUnit[] = [];
+  for (const [index, document] of documents.value().entries()) {
+    const source = isRecord(document) ? document.source : undefined;
+    if (!(isRecord(document) && isRecord(source))) {
+      continue;
+    }
+    const write = (next: Record<string, unknown>): void => {
+      documents.set(index, { ...document, source: next });
+      params.documents = documents.value();
+    };
+    let parts: ScanPart[] = [];
+    if (typeof source.text === "string") {
+      parts = stringPart(
+        source.text,
+        (text) => write({ ...source, text }),
+        document,
+        "document"
+      );
+    } else if (isRecord(source.data)) {
+      parts = stringPart(
+        jsonText(source.data),
+        (text) => write({ ...source, data: { content: text } }),
+        document,
+        "document"
+      );
+    }
+    if (parts.length > 0) {
+      units.push({
+        source: "tool",
+        kind: "document",
+        parts,
+        index,
+        history: true,
+      });
+    }
+  }
+  return units;
 }
 
 /** Guards the tool call arguments of a message, in place. */
@@ -492,6 +669,23 @@ export function shieldOpenAI<
   const { chat } = client;
   const { completions } = chat;
   const originalCreate = completions.create.bind(completions);
+  const abortError = clientAbort(client);
+
+  /** Hardens `params` and lists the text to check. */
+  const requestUnits = (params: ChatCompletionParams): ScanUnit[] => {
+    const units = shield.input.system
+      ? systemUnit(instructionText(params.messages))
+      : [];
+    if (params.messages) {
+      hardenMessages(params.messages, shield.harden);
+      return [
+        ...units,
+        ...messageUnits(params.messages),
+        ...documentUnits(params),
+      ];
+    }
+    return [...units, ...documentUnits(params)];
+  };
 
   const wrappedCreate = async (...args: unknown[]) => {
     const originalParams = (args[0] as ChatCompletionParams) ?? {};
@@ -507,11 +701,8 @@ export function shieldOpenAI<
     const derivedSystemPrompt =
       options.systemPrompt ?? instructionText(params.messages);
 
-    const scope = shield.input.begin();
-    if (params.messages) {
-      hardenMessages(params.messages, shield.harden);
-      await checkMessages(params.messages, scope);
-    }
+    const scope = shield.input.begin(requestSignal(args[1]), false, abortError);
+    await scope.scan(requestUnits(params));
 
     const response = await callProvider(scope, () => originalCreate(...args));
     const { output } = shield;
@@ -553,7 +744,8 @@ export function shieldOpenAI<
       create: shieldResponsesCreate(
         responses.create.bind(responses),
         options,
-        shield
+        shield,
+        abortError
       ),
     });
   }

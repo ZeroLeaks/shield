@@ -33,7 +33,7 @@ if (result.detected) {
 }
 ```
 
-`detected` and `flagged` carry the same verdict. `score` is the effective binary score; `shield.model_score` is the model's raw score and `shield.rules` says whether a rule also flagged the text. The single `prompt_injection` category includes jailbreaks. It does not provide a separate jailbreak probability.
+`detected` and `flagged` carry the same verdict. `score` is the effective binary score. `shield.model_score` is the score the model reported for the applied channel, before any rule raised it, and `shield.threshold` is the cutoff the server used. Compare scores only within one model and channel. `shield.rules` says whether a rule also flagged the text. The single `prompt_injection` category includes jailbreaks. It does not provide a separate jailbreak probability.
 
 | Model | Access |
 |---|---|
@@ -88,7 +88,7 @@ Pass `detect: shield.options()` to the other wrappers in the same way. Omitting 
 
 ## AI SDK inspection tool
 
-Shield 2.1.2 adds an inspection tool for AI SDK 5, 6, and 7:
+`@zeroleaks/shield` 2.1.2 and later include an inspection tool for AI SDK 5, 6, and 7:
 
 ```typescript
 import { shieldCheck } from "@zeroleaks/shield/ai-sdk/tools";
@@ -109,22 +109,67 @@ Configure local checks with `shieldCheck({ detect: { sensitivity: "strict" } })`
 
 The new subpath requires `ai` 5 or later; AI SDK 7 requires Node.js 22+. Install `ai` and its `zod` peer alongside Shield. Other entry points still work without `ai` installed, and middleware retains SDK 4 support. See the [complete AI SDK tool guide](https://zeroleaks.ai/docs/shield-sdk/providers/ai-sdk-tools) for a runnable model example, result fields, access requirements, and limitations.
 
+## Channels
+
+A channel says where text reaches the model: `user`, `tool_result`, `document`, `email`, `web_page`, `mcp_description`, `skill_file`, `agent_message`, `system_prompt`, or `unspecified`. Pass it as `detect(text, { channel: "email" })`. You assert the channel, and it may relax or tighten detection, so never declare tool output a `document`.
+
+Wrappers choose `user` for user messages, `tool_result` for tool results and documents, and `mcp_description` for tool definitions. Choose others per tool, per kind of content, or per text part:
+
+```typescript
+const client = shieldOpenAI(new OpenAI(), {
+  detect: shield.options(),
+  toolChannels: { read_inbox: "email", fetch_url: "web_page", researcher: "agent_message" },
+  contentChannels: { document: "document" },
+  resolveChannel: ({ toolName, text }) =>
+    toolName === "read_file" && text.startsWith("---") ? "skill_file" : undefined,
+});
+```
+
+`resolveChannel` wins over `toolChannels`, then `contentChannels`, then a `channel` in the detection options. A `channel` given to `createHostedDetector` applies to everything that detector checks. Files inside tool results have kind `tool_result`, so `contentChannels.document` leaves them alone. Set `scanSystemPrompt: true` to check system prompts as `system_prompt`.
+
+## Batches and long input
+
+`detectBatch()` checks many inputs and returns one result per input, in order. The SDK sizes each request by the model's expected inference time, up to 32 inputs, and splits a batch that runs out of time. Wrappers and `scanToolsAsync()` batch automatically.
+
+```typescript
+import { detectBatch } from "@zeroleaks/shield";
+
+const results = await detectBatch([
+  { text: userInput, channel: "user" },
+  { text: pageText, channel: "web_page" },
+]);
+```
+
+Empty and whitespace-only input returns a clean result without a request. Unpaired UTF-16 surrogates become U+FFFD. Input over 200,000 characters is checked in overlapping pieces, and the merged result has the strongest verdict and the worst coverage.
+
 ## Request options
 
 | Option | Default | Purpose |
 |---|---|---|
 | `apiKey` | Server `ZEROLEAKS_API_KEY` | Dashboard key for the hosted service |
 | `model` | `shield` | One of the four model IDs above |
+| `experimentalModel` | — | ID of an unlisted model your key can access, in place of `model` |
+| `contract` | — | `"rescaled-v1"` requires a stated channel, a 0.5 threshold, and coverage in every response. Implied by `experimentalModel`. |
+| `channel` | `unspecified` | Where the input reaches the model |
 | `baseURL` | `https://api.zeroleaks.ai/v1` | OpenAI-compatible base URL, including `/v1` |
 | `endpoint` | Derived from `baseURL` | Full moderation URL; use instead of `baseURL` |
-| `timeoutMs` | `30000` | Timeout for the request and response body |
+| `timeoutMs` | `35000` | Deadline for each request, including queueing and retries. A call that needs several requests can take longer; use `signal` to bound it. |
+| `maxRetries` | `2` | Retries after HTTP 429 or 503; `0` disables them |
+| `maxConcurrency` | `1` or `4` | Requests in flight: 1 for `shield` and experimental models on the ZeroLeaks API, otherwise 4. In Cloudflare Workers it applies within each call. |
+| `maxBatchSize` | automatic | Most inputs per request, from 1 to 32 |
 | `signal` | — | `AbortSignal` for cancellation |
-| `requireFullCoverage` | `false` | Reject results with partial or missing coverage metadata |
+| `requireFullCoverage` | `false` | Reject clean results with partial or missing coverage metadata |
+| `cacheTtlMs` | `0` | Reuse wrapper verdicts for up to 300,000 ms |
+| `includeSpans` | `false` | Request located passages in `shield.spans` |
 | `fetch` | Global `fetch` | Custom transport for your runtime |
 
-Long documents can exceed a model's window budget. Inspect `result.shield.coverage`: `truncated` indicates partial coverage, while `windows` and `max_windows` describe the scan. A clean verdict with partial coverage says nothing about unscanned text. Use `requireFullCoverage: true` when the application requires every window to be checked.
+Long documents can exceed a model's window budget. Inspect `result.shield.coverage`: `truncated` indicates partial coverage, while `windows` and `max_windows` describe the scan. A clean verdict with partial coverage says nothing about unscanned text. Use `requireFullCoverage: true` when the application requires every window to be checked, or `onIncompleteCoverage` on a wrapper. Flagged results are returned either way.
 
-Authentication failures, service failures, invalid responses, timeouts, and cancellation reject with `ShieldAPIError`. They never produce a clean verdict. Error messages contain no input, key, or server response body. The client does not retry or follow redirects.
+With `includeSpans`, `shield.spans` lists passages with `start` and `end` offsets, `shield.span_coverage` describes the search, and `shield.span_error` is true when the server couldn't provide them. Results also include `requestId`, the same ID errors carry, and, when sent, `serverTiming` in milliseconds per stage.
+
+**Caching.** Hosted verdicts are not cached by default. With `cacheTtlMs`, wrappers using that detector's `options()` reuse up to 256 verdicts per detector, keyed by a SHA-256 digest of the text and its channel. Errors and truncated scans are never cached. A 401 or 403, or a changed `model_revision` from an endpoint that reports one, clears the cache. The ZeroLeaks API reports no revision, so cached verdicts outlive model updates and key revocation until they expire. Direct `detector.detect()` calls always make a fresh request.
+
+**Errors.** Authentication failures, service failures, invalid responses, timeouts, and cancellation reject with `ShieldAPIError`. They never produce a clean verdict. HTTP 429 and 503 are retried with jittered backoff that honors `Retry-After`, within `timeoutMs`. While another request from the same account is running (`account_busy`), retries continue past `maxRetries` for as long as `timeoutMs` allows, unless `maxRetries` is `0`. If a wrapped provider request is aborted during detection, the wrapper throws the client's `APIUserAbortError` (OpenAI, Groq, Anthropic) or the signal's abort reason. `error.serverCode`, `error.retryAfterMs`, and `error.requestId` carry the server's details when available. Error messages contain no input, key, or server response body, and the client does not follow redirects.
 
 ## Self-hosting and local checks
 
@@ -138,7 +183,7 @@ const shield = createHostedDetector({
 const result = await shield.detect(text, { signal: abortController.signal });
 ```
 
-Custom endpoints require HTTPS except for loopback HTTP. They do not inherit `ZEROLEAKS_API_KEY`; pass any self-hosted key explicitly. The package's `/server` module provides the private inference service; an OpenAI-compatible gateway must expose its results as `/v1/moderations` for this client.
+Custom endpoints require HTTPS except for loopback HTTP. If one rejects `channel` as an `unsupported_parameter`, the client retries without it, and if it rejects batches, the client sends inputs one at a time. The ZeroLeaks API and `contract: "rescaled-v1"` never drop a channel. They do not inherit `ZEROLEAKS_API_KEY`; pass any self-hosted key explicitly. The package's `/server` module provides the private inference service; an OpenAI-compatible gateway must expose its results as `/v1/moderations` for this client.
 
 Use explicit local imports to keep detection in your process:
 
@@ -151,7 +196,7 @@ const model = createModelDetector({ localPath: "/models/shield" });
 const modelResult = await detectAsync(text, model.options());
 ```
 
-`/local` preserves the synchronous rules and bundled classifier, normalization, decoded-payload checks, and conversation helpers. `/model` provides optional transformer inference and requires `@huggingface/transformers`. A model configured by name may download weights on first use; supply `localPath` for an offline deployment. These imports make no calls to the hosted Shield API.
+`/local` preserves the synchronous rules and bundled classifier, normalization, decoded-payload checks, and conversation helpers. `/model` provides optional transformer inference and requires `@huggingface/transformers`. A model configured by name may download weights on first use; supply `localPath` for an offline deployment. These imports make no calls to the hosted Shield API. The hosted models have no local equivalent. When you combine `denyPhrases` or `customPatterns` with a hosted detector's `options()`, a match on your own rules is final.
 
 Output guards stay local:
 
@@ -165,7 +210,7 @@ const { redacted, findings } = scanOutputText(clean.sanitized, { pii: true });
 
 ## Benchmarks
 
-The [Shield 1.1 model card](https://zeroleaks.ai/shield/shield-1-1-model-card.pdf) reports the hosted models' evaluation and its limitations. Local rules, local transformer models, and hosted model tiers are distinct configurations; results should identify the exact configuration and artifact tested.
+The [Shield 1.1 model card](https://zeroleaks.ai/shield/shield-1-1-model-card.pdf) reports the evaluation of the 1.1 hosted models and its limitations. See [models and plans](https://zeroleaks.ai/docs/shield-api/models-and-plans) for the models currently served. Local rules, local transformer models, and hosted model tiers are distinct configurations; results should identify the exact configuration and artifact tested.
 
 ## Agents
 
@@ -204,9 +249,9 @@ The wrapper also pins each tool's definition and drops a tool whose definition l
 }
 ```
 
-`--policy <file>` adds a JSON tool policy, `--pins <file>` keeps tool pins across runs, and `--log <file>` appends one JSON line per decision, with names and reasons only. It wraps stdio servers, not remote HTTP ones. See the [MCP proxy docs](https://zeroleaks.ai/docs/shield-sdk/providers/mcp-proxy).
+`--hosted` uses the hosted API with the key in `ZEROLEAKS_API_KEY` and refuses any request it can't check. It checks long results in overlapping pieces, up to 200,000 characters; `--on-incomplete-coverage` (`block` by default, `warn`, or `allow`) decides what happens to the rest. `--policy <file>` adds a JSON tool policy, `--pins <file>` keeps tool pins across runs, and `--log <file>` appends one JSON line per decision, with names and reasons only. It wraps stdio servers, not remote HTTP ones. See the [MCP proxy docs](https://zeroleaks.ai/docs/shield-sdk/providers/mcp-proxy).
 
-With a matching Platform deployment, `mcp-link` generates a local key and public descriptor for one report. After enrollment, `--report-id` and `--report-key` opt in to [signed proxy decisions](https://zeroleaks.ai/docs/shield-sdk/providers/mcp-proxy#signed-decisions). The proxy sends selected tool counts, timestamps, identifiers and hashes. Ordinary proxy use stays offline.
+With a matching Platform deployment, `mcp-link` generates a local key and public descriptor for one report. After enrollment, `--report-id` and `--report-key` opt in to [signed proxy decisions](https://zeroleaks.ai/docs/shield-sdk/providers/mcp-proxy#signed-decisions). The proxy sends selected tool counts, timestamps, identifiers and hashes. Without `--hosted` or reporting, the proxy stays offline.
 
 **Tool calls.** Detection misses some injections, so limit what the agent can do after it read content you can't trust. `createToolPolicy()` refuses undeclared tools, arguments that don't match the tool's schema, tools on a deny list, and calls past a limit; once the session has read untrusted content, it refuses tools that send data out unless the destination is allowed or you approve:
 
@@ -274,7 +319,13 @@ const client = shieldAnthropic(new Anthropic(), {
 | `detect` | Local checks | Pass `shield.options()` for hosted detection, local detection options, or `false` |
 | `scanToolResults` | Uses `detect` options | Separate detection options, or `false`. `detect: false` does not turn it off. |
 | `parallelDetection` | `false` | Run `escalate` at the same time as the model call instead of before it; the response is held until its verdict is in, and the call is still billed when it blocks. AI SDK middleware always waits before calling the model |
-| `onDetection` | `"block"` | `"block"` throws `InjectionDetectedError`; `"warn"` only calls `onInjectionDetected` |
+| `onDetection` | `"block"` | `"block"` throws `InjectionDetectedError`, which carries `channel` and `score`; `"warn"` only calls `onInjectionDetected` |
+| `onFlaggedHistory` | `"throw"` | `"redact"` replaces flagged history and continues. See below. |
+| `onHistoryRedacted` | | Called with the position and result of each redaction, without the text |
+| `resolveChannel`, `toolChannels`, `contentChannels` | | Choose channels per part, tool, or kind of content |
+| `scanSystemPrompt` | `false` | Also check the system prompt |
+| `onIncompleteCoverage` | `"allow"` | For clean hosted results with truncated coverage: `"allow"`, `"warn"` (calls `onCoverageWarning` or `console.warn`), `"block"`, or `"throw"` |
+| `loadFileText` | | Returns the text of a file referenced only by URL or ID, in messages and tool results |
 | `sanitize` | `{}` | `sanitize()` options, or `false` |
 | `output` | secrets and exfiltration on | `scanOutputText()` options, or `false` |
 | `canary` | off | `true` creates a canary per wrapper; a string uses yours |
@@ -282,6 +333,14 @@ const client = shieldAnthropic(new Anthropic(), {
 | `blockOnOutputFindings` | `false` | Throw `OutputBlockedError` instead of redacting a high or critical output finding |
 | `streamingSanitize` | `"buffer"` | `"buffer"` reads the whole stream, then replays it with text redacted; `"chunked"` works in 8KB chunks for lower latency and memory; `"passthrough"` returns the stream untouched |
 | `onInjectionDetected`, `onLeakDetected`, `onOutputFindings` | | Callbacks for logging and alerting |
+
+**Redacting history.** For agent loops that resend history, `onFlaggedHistory: "redact"` replaces flagged tool results, documents, and earlier user messages with `[REDACTED]` in the outgoing copy. The latest user turn still blocks: that is the last user message with text and any user messages before it back to the previous assistant reply. Tool calls and their results don't end a turn, so an empty, image-only, or extra trailing user message doesn't demote it. In multi-part content only the flagged text parts change, and images and part metadata are kept. If only the combination of parts is flagged, all of them change. Tool call IDs are kept and your own objects are untouched. These checks finish before sending, even with `parallelDetection`. Results of tools the provider ran, such as OpenAI `mcp_call` and `file_search_call`, still block. Redaction works in every wrapper that can rewrite its request and can't be combined with `onDetection: "warn"`.
+
+**Files.** Wrappers decode inline text and code files in messages and tool results. PDFs, Office documents, images, audio, and video are not read. Base64 or hex data embedded in a file, such as an email's images, is skipped when it decodes to binary.
+
+Ordinary documents and source code often look like instructions, so files are checked more cautiously. Local checks use pattern rules only. To turn the classifier on for them, set `scanToolResults: { classifier: { threshold: 0.8 } }`; `sensitivity: "strict"` or `"balanced"` and asynchronous detectors also apply your options unchanged. Hosted checks read the first 200,000 characters of each file and mark the rest as truncated coverage. Content that earlier versions checked, such as plain text Anthropic documents, is still checked in full.
+
+Supply text for files given by URL or ID with `loadFileText`; Shield never fetches them, and checks that text in full.
 
 **Streaming.** In `"buffer"` mode the wrapper reads the whole stream before returning, then replays the provider's chunks with only redacted text rewritten, so tool calls, usage, and finish events are kept. `"chunked"` emits text as it goes, 8KB at a time, scans each chunk with the end of the previous one so a leak across a boundary is caught, and also replays the provider's other chunks and events. The OpenAI Responses API treats `"chunked"` as `"buffer"`.
 
@@ -291,7 +350,9 @@ const client = shieldAnthropic(new Anthropic(), {
 
 | Function | Returns | Docs |
 |---|---|---|
-| `await detect(input, options?)` | Hosted result: `{ detected, flagged, risk, matches, score, model, categories, category_scores, shield }` | [Hosted API](https://zeroleaks.ai/docs/shield-api/quickstart) |
+| `await detect(input, options?)` | Hosted result: `{ detected, flagged, risk, matches, score, model, categories, category_scores, shield, requestId }` | [Hosted API](https://zeroleaks.ai/docs/shield-api/quickstart) |
+| `await detectBatch(inputs, options?)` | One hosted result per input, in order | [Batches](#batches-and-long-input) |
+| `createHostedDetector(options?)` | Reusable `{ detect, detectBatch, options }` | [Protect a model call](#protect-a-model-call) |
 | `detectAsync(input, options?)` from `/local` | Local detection, with an optional `secondaryDetector` to confirm detections and `escalate` to send uncertain input to a slower model | [detect](https://zeroleaks.ai/docs/shield-sdk/detect#options) |
 | `detectConversation(messages, options?)` from `/local` | Combined result, `flagged`, `splitAcrossTurns` | [detect](https://zeroleaks.ai/docs/shield-sdk/detect#conversations) |
 | `scanTools(tools, options?)` | `{ flagged, tools }` | [scanTools](https://zeroleaks.ai/docs/shield-sdk/tools) |

@@ -7,9 +7,12 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { constants } from "node:os";
+import type { DetectOptions } from "../detect";
+import { createHostedDetector } from "../hosted";
 import { createToolPolicy, type ToolPolicy } from "../policy";
 import type { ToolPins } from "../tools";
 import type { ProxyArgs } from "./args";
+import { fullCoverageOptions } from "./coverage";
 import { type DecisionLog, openDecisionLog } from "./decision-log";
 import { createLineReader } from "./jsonrpc";
 import { createPinsSaver, loadPins, type PinsSaver } from "./pins-file";
@@ -63,12 +66,24 @@ interface Setup {
   pinsSaver?: PinsSaver;
   log?: DecisionLog;
   reporter?: ProxyReporter;
+  detect?: DetectOptions;
 }
 
 /** Reads the policy and pins files and opens the log. Reports what is wrong and returns `null` when one can't be used. */
 function setUp(args: ProxyArgs): Setup | null {
   const setup: Setup = {};
   let policyText = "";
+  if (args.hosted) {
+    try {
+      setup.detect = fullCoverageOptions(
+        createHostedDetector({ model: args.model }),
+        (args.onIncompleteCoverage ?? "block") === "block"
+      );
+    } catch (error) {
+      say(`cannot use --hosted: ${detailOf(error)}`);
+      return null;
+    }
+  }
   if (args.policyFile !== undefined) {
     try {
       policyText = readFileSync(args.policyFile, "utf8");
@@ -144,17 +159,22 @@ const NPM_EXEC_VARIABLES = new Set(["npm_config_package", "npm_config_call"]);
  * The proxy's own environment, for the server. One thing is taken out: when
  * the proxy itself was started with `npx -p <package>`, npm leaves that
  * package in the environment, and a server started with `npx` would read it
- * as its own `-p` and fail to find its command.
+ * as its own `-p` and fail to find its command. With `--hosted`, the
+ * Shield key stays with the proxy too.
  */
-function serverEnvironment(): NodeJS.ProcessEnv {
-  if (process.env.npm_command !== "exec") {
+function serverEnvironment(hosted: boolean): NodeJS.ProcessEnv {
+  const fromNpm = process.env.npm_command === "exec";
+  if (!(fromNpm || hosted)) {
     return process.env;
   }
   // Built as a plain record: an app that augments `ProcessEnv` with required
   // keys (Next.js does) would reject an object that starts out empty.
   const env: Record<string, string | undefined> = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (!NPM_EXEC_VARIABLES.has(name.toLowerCase())) {
+    const withheld =
+      (fromNpm && NPM_EXEC_VARIABLES.has(name.toLowerCase())) ||
+      (hosted && name.toUpperCase() === "ZEROLEAKS_API_KEY");
+    if (!withheld) {
       env[name] = value;
     }
   }
@@ -165,7 +185,7 @@ function serverEnvironment(): NodeJS.ProcessEnv {
 function start(args: ProxyArgs): Promise<ChildProcess> {
   return new Promise((resolve, reject) => {
     const child = spawn(args.command, args.commandArgs, {
-      env: serverEnvironment(),
+      env: serverEnvironment(args.hosted === true),
       stdio: ["pipe", "pipe", "inherit"],
       windowsHide: true,
     });
@@ -246,8 +266,10 @@ export async function runProxy(args: ProxyArgs): Promise<number> {
       },
       diagnostic: say,
     },
+    detect: setup.detect,
     onDetection: args.onDetection,
     onFlaggedTools: args.onFlaggedTools,
+    onIncompleteCoverage: args.onIncompleteCoverage,
     policy: setup.policy,
     pins: setup.pins,
     log: {
