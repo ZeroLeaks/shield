@@ -20,6 +20,7 @@ export {
 } from "./detect";
 export {
   type BlockedFinding,
+  type InjectionDetails,
   InjectionDetectedError,
   type InjectionSource,
   LeakDetectedError,
@@ -35,8 +36,12 @@ export {
   spotlightInstruction,
 } from "./harden";
 export {
+  type BatchingHostedDetector,
   createHostedDetector,
   detect,
+  detectBatch,
+  type ExperimentalModelOptions,
+  type HostedBatchInput,
   type HostedCoverage,
   type HostedDetectOptions,
   type HostedDetectOptions as DetectOptions,
@@ -44,11 +49,19 @@ export {
   type HostedDetectResult,
   type HostedDetectResult as DetectResult,
   type HostedRequestOptions,
+  MAX_HOSTED_BATCH_SIZE,
+  MAX_HOSTED_INPUT_LENGTH,
   SHIELD_API_BASE_URL,
   SHIELD_MODELS,
   ShieldAPIError,
+  type ShieldContract,
   type ShieldModel,
 } from "./hosted";
+export type {
+  HostedShieldDetails,
+  HostedSpan,
+  HostedSpanCoverage,
+} from "./hosted-result";
 export {
   createLlmDetector,
   LLM_DETECTOR_PROMPT,
@@ -118,7 +131,19 @@ export {
   shieldGoogleGenAI,
 } from "./providers/google";
 export { type ShieldGroqOptions, shieldGroq } from "./providers/groq";
-export type { ShieldProviderOptions } from "./providers/guard";
+export type {
+  ShieldHistoryOptions,
+  ShieldProviderOptions,
+} from "./providers/guard";
+export type { IncompleteCoveragePolicy } from "./providers/input-guard";
+export type {
+  ShieldChannelContext,
+  ShieldChannelResolver,
+  ShieldContentKind,
+  ShieldFileLoader,
+  ShieldFileReference,
+  ShieldRedaction,
+} from "./providers/input-scan";
 export { type ShieldMcpOptions, shieldMcpClient } from "./providers/mcp";
 export { type ShieldMistralOptions, shieldMistral } from "./providers/mistral";
 export { type ShieldOpenAIOptions, shieldOpenAI } from "./providers/openai";

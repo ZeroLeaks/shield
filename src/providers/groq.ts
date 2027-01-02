@@ -1,7 +1,6 @@
-import type { ShieldProviderOptions } from "./guard";
-import { shieldOpenAI } from "./openai";
+import { type ShieldOpenAIOptions, shieldOpenAI } from "./openai";
 
-export interface ShieldGroqOptions extends ShieldProviderOptions {}
+export interface ShieldGroqOptions extends ShieldOpenAIOptions {}
 
 export function shieldGroq<
   T extends { chat: { completions: { create(...args: unknown[]): unknown } } },

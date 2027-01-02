@@ -1,14 +1,29 @@
 import { type HardenOptions, harden } from "../harden";
+import { isRecord } from "../type-guards";
+import { externalUnits } from "./content-blocks";
 import {
   callProvider,
   createShield,
   endWhenSettled,
-  type InputScope,
   type OutputGuard,
-  type ShieldProviderOptions,
+  type ShieldHistoryOptions,
   whenSettled,
 } from "./guard";
-import { withOverrides } from "./shared";
+import type { InputScope } from "./input-guard";
+import {
+  assistantTurn,
+  callNames,
+  clientAbort,
+  contentView,
+  latestTurnStart,
+  messageUnit,
+  requestSignal,
+  type ScanUnit,
+  systemUnit,
+  type TurnRole,
+  userTurn,
+} from "./input-scan";
+import { list, str, withOverrides } from "./shared";
 import {
   chunkString,
   createSlotSanitizer,
@@ -17,7 +32,7 @@ import {
   type TextSlot,
 } from "./streaming";
 
-export interface ShieldAnthropicOptions extends ShieldProviderOptions {}
+export interface ShieldAnthropicOptions extends ShieldHistoryOptions {}
 
 type MessageContent = string | Array<{ type: string; text: string }>;
 
@@ -53,102 +68,68 @@ function extractText(content: MessageContent): string {
   );
 }
 
-function isBlock(value: unknown): value is Block {
-  return typeof value === "object" && value !== null;
+interface Message {
+  role: string;
+  content: MessageContent;
 }
 
-/** Text of the text blocks in `blocks`. */
-function textBlocks(blocks: unknown): string {
-  if (!Array.isArray(blocks)) {
-    return "";
+const isTextBlock = (block: unknown): boolean =>
+  isRecord(block) && block.type === "text";
+
+// Server tools run within the reply, so only client tool calls continue the turn.
+const isToolCall = (block: unknown): boolean =>
+  isRecord(block) && block.type === "tool_use";
+
+function turnRole(msg: Message): TurnRole {
+  if (msg.role === "assistant") {
+    return assistantTurn(list(msg.content).some(isToolCall));
   }
-  return blocks
-    .filter(
-      (b): b is Block & { text: string } =>
-        isBlock(b) && b.type === "text" && typeof b.text === "string"
-    )
-    .map((b) => b.text)
-    .join("\n");
+  return msg.role === "user" ? userTurn(extractText(msg.content)) : "other";
 }
 
-/** Text of a document block with a plain text or content source. PDFs and URLs are not read. */
-function documentText(block: unknown): string {
-  if (!(isBlock(block) && isBlock(block.source))) {
-    return "";
-  }
-  const { source } = block;
-  if (source.type === "text" && typeof source.data === "string") {
-    return source.data;
-  }
-  if (source.type === "content") {
-    return typeof source.content === "string"
-      ? source.content
-      : textBlocks(source.content);
-  }
-  return "";
-}
-
-/** Text of the blocks a tool result holds: text, documents, and search results. */
-function nestedText(blocks: unknown[]): string {
-  const texts: string[] = [];
-  for (const block of blocks) {
-    if (!isBlock(block)) {
-      continue;
-    }
-    if (block.type === "text" && typeof block.text === "string") {
-      texts.push(block.text);
-    } else if (block.type === "document") {
-      texts.push(documentText(block));
-    } else if (block.type === "search_result") {
-      texts.push(textBlocks(block.content));
+function rememberCalls(
+  msg: Message,
+  names: ReturnType<typeof callNames>
+): void {
+  for (const block of list(msg.content)) {
+    if (isRecord(block) && str(block.type)?.endsWith("tool_use")) {
+      names.add(block.id, block.name);
     }
   }
-  return texts.filter(Boolean).join("\n");
 }
 
-/**
- * Text the model reads from outside the conversation: tool results,
- * documents, search results, and fetched web pages. `undefined` for any
- * other block.
- */
-function externalText(block: Block): string | undefined {
-  switch (block.type) {
-    case "tool_result":
-      if (typeof block.content === "string") {
-        return block.content;
-      }
-      return Array.isArray(block.content) ? nestedText(block.content) : "";
-    case "document":
-      return documentText(block);
-    case "search_result":
-      return textBlocks(block.content);
-    case "web_fetch_tool_result":
-      return isBlock(block.content) && block.content.type === "web_fetch_result"
-        ? documentText(block.content.content)
-        : "";
-    default:
-      return;
-  }
-}
-
-async function checkMessages(
-  messages: Array<{ role: string; content: MessageContent }>,
-  input: InputScope
-): Promise<void> {
-  for (const msg of messages) {
+function messageUnits(
+  messages: Message[],
+  tools: boolean,
+  system: boolean
+): ScanUnit[] {
+  const turn = latestTurnStart(messages.map(turnRole));
+  const names = callNames();
+  return messages.flatMap((msg, index) => {
+    rememberCalls(msg, names);
+    const view = contentView<MessageContent>(
+      msg.content,
+      (next) => {
+        msg.content = next;
+      },
+      isTextBlock,
+      msg
+    );
+    let units: ScanUnit[] = [];
     if (msg.role === "user") {
-      await input.check(extractText(msg.content), "user");
+      units = [messageUnit("user", view, index, turn, { separator: " " })];
+    } else if (system && msg.role === "system") {
+      units = systemUnit(systemText(msg.content)).map((unit) => ({
+        ...unit,
+        index,
+      }));
     }
-    if (!(input.tool && Array.isArray(msg.content))) {
-      continue;
+    const { content, commit } = view;
+    if (!(tools && content)) {
+      return units;
     }
-    for (const block of msg.content as unknown[]) {
-      const text = isBlock(block) ? externalText(block) : undefined;
-      if (text) {
-        await input.check(text, "tool");
-      }
-    }
-  }
+    return [...units, ...externalUnits(content, names, { index, commit })];
+  });
 }
 
 /**
@@ -378,7 +359,7 @@ function systemText(system: System | undefined): string | undefined {
     return;
   }
   return system
-    .filter((b) => b.type === "text" && typeof b.text === "string")
+    .filter((b) => b?.type === "text" && typeof b.text === "string")
     .map((b) => b.text)
     .join(" ");
 }
@@ -405,6 +386,7 @@ export function shieldAnthropic<
   const shield = createShield(options);
   const { messages } = client;
   const originalCreate = messages.create.bind(messages);
+  const abortError = clientAbort(client);
 
   const wrappedCreate = async (...args: unknown[]) => {
     const originalParams =
@@ -429,10 +411,15 @@ export function shieldAnthropic<
     if (shield.harden && params.system) {
       params.system = hardenSystem(params.system, shield.harden);
     }
-    const scope = shield.input.begin();
-    if (params.messages) {
-      await checkMessages(params.messages, scope);
-    }
+    const scope = shield.input.begin(requestSignal(args[1]), false, abortError);
+    await scope.scan([
+      ...(shield.input.system
+        ? systemUnit(systemText(originalParams.system))
+        : []),
+      ...(params.messages
+        ? messageUnits(params.messages, shield.input.tool, shield.input.system)
+        : []),
+    ]);
 
     const response = await callProvider(scope, () => originalCreate(...args));
     if (!shield.output.active(derivedSystemPrompt)) {

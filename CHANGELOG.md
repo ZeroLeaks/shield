@@ -1,5 +1,42 @@
 # Changelog
 
+## [2.4.0] - 2027-01-02
+
+### Added
+
+- `detectBatch()` and `createHostedDetector().detectBatch()` check many inputs with per-item channels and return results in order. Wrappers and `scanToolsAsync()` batch hosted checks automatically. Requests are sized by the model's expected inference time and `timeoutMs`, up to 32 inputs, and a batch that runs out of time is split in half. `maxBatchSize` sets a lower cap. `scanToolsAsync()` runs other detectors with bounded `concurrency`.
+- `onFlaggedHistory: "redact"` replaces flagged tool results, documents, and earlier user messages in the outgoing request for OpenAI, Groq, Anthropic, Mistral, Google Gen AI, the AI SDK, and `shieldChatModel`. The latest user turn still blocks, including across tool exchanges, and so do results of tools the provider ran. `onHistoryRedacted` reports each redaction without the text.
+- `resolveChannel`, `toolChannels`, and `contentChannels` choose channels per part, tool, or kind of content. `scanSystemPrompt` checks system prompts. Agents guardrails accept `channel`, and `shieldCheck` accepts `channel` and `forwardSourceChannel`.
+- Wrappers read inline text and code files in messages and tool results, skipping embedded binary data. By default local checks of these files use pattern rules only; set `classifier` in `scanToolResults` to turn the classifier on. Hosted checks read the first 200,000 characters of each file and report the rest as truncated coverage. `loadFileText` supplies text for files given by URL or ID, in wrappers and Agents guardrails.
+- Wrappers read more content: Groq documents, OpenAI Responses `mcp_call` and `mcp_list_tools` errors, `program_output`, search and code interpreter results, Anthropic document `title` and `context`, Mistral `resource` chunks, Google `fileData`, AI SDK denial reasons and AI SDK 4 UI messages, and LangChain provider-native file blocks and unrecognized tool output. Tool scans include `title`, `annotations`, and `outputSchema`.
+- `onIncompleteCoverage` (`"allow"`, `"warn"`, `"block"`, `"throw"`) and `onCoverageWarning` handle truncated hosted scans in wrappers.
+- Opt-in hosted verdict caching with `cacheTtlMs`, up to five minutes. Off by default.
+- Jittered retries on HTTP 429 and 503 (`maxRetries`), which continue within `timeoutMs` while the account is busy, a concurrency limit (`maxConcurrency`), and `serverCode`, `retryAfterMs`, and `requestId` on `ShieldAPIError`.
+- `includeSpans`, `requestId`, and `serverTiming` for hosted results.
+- `experimentalModel` and `contract: "rescaled-v1"` for unlisted models a key can access.
+- `signal` on local `DetectOptions` and `DetectContext`. Wrappers forward the provider request's abort signal and keep the client's usual abort error.
+- `channel` and `score` on `InjectionDetectedError`.
+- `zeroleaks-shield mcp-proxy --hosted` and `--model`. Long content is checked in overlapping pieces, and `--on-incomplete-coverage` (default `block`) decides what happens to content that couldn't be checked in full. Failed checks are logged as `detection_failed`. Server instructions are checked as `mcp_description`.
+
+### Changed
+
+- The default hosted timeout is 35 seconds, up from 30. It applies to each request and covers its retries.
+- Blank input returns a clean result without a request. Unpaired surrogates are replaced, and input over 200,000 characters is split on code point boundaries.
+- `requireFullCoverage` returns flagged results even when coverage is partial.
+- A `channel` set on `createHostedDetector` is carried through `options()` into wrappers.
+- The client no longer retries without `channel` on the ZeroLeaks API. Custom endpoints keep that fallback and fall back to single requests when they refuse batches.
+- `mcp-proxy` checks `server/discover` instructions and errors returned for tool calls, resources, and prompts, and refuses task results.
+
+### Fixed
+
+- `mcp-proxy` delivers at most one response per request and drops responses that match no open request. Earlier versions could pass an unexpected response to the host unchecked.
+- Overlapping MCP `listTools` calls no longer let an older result replace a newer one.
+- LangChain tool output made of objects with their own `type` field is scanned.
+- `denyPhrases` and `customPatterns` take precedence over a hosted or secondary detector.
+- Mutating the result passed to `onInjectionDetected` could bypass blocking.
+- Merged results for long input keep `model`, `shield`, and the worst coverage.
+- A per-call `signal` no longer replaces the detector's own `signal`.
+
 ## [2.3.1] - 2026-12-28
 
 - Added optional signed proxy reports. `mcp-link` creates a local signing key. `mcp-proxy` sends selected tool decision counts to a registered Platform report only with both reporting flags. Local checks continue during delivery failures.
@@ -81,7 +118,7 @@ Shield now protects agents, not just chat prompts: it scans tool results and doc
 - **`detectAsync()` `escalate` option:** Sends input the classifier is unsure about (score at or above `minScore`, 0.15 by default) to a slower detector you provide, such as a transformer model, and keeps everything else on the fast path.
 - **`sanitize()` `decodePayloads` option.**
 - **`training/`:** The featurizer and training pipeline that build the classifier from public data.
-- **`benchmark/`:** The archived harness builds 13 benchmark sets and six sets named `heldout`, runs local Shield configurations and other detectors, and scores the results. An early local Shield 2.0 configuration recorded mean balanced accuracy of 0.734 on the latter group, compared with 0.631 for 1.2.1 and 0.895 for ProtectAI's DeBERTa v2 model in that run. Later development used these evaluations; the figures do not measure current hosted tiers.
+- **`benchmark/`:** The archived harness builds 13 benchmark sets and six sets named `heldout`, runs local Shield configurations and other detectors, and scores the results. An early local configuration of Shield v2.0 recorded mean balanced accuracy of 0.734 on the latter group, compared with 0.631 for 1.2.1 and 0.895 for ProtectAI's DeBERTa v2 model in that run. Later development used these evaluations; the figures do not measure current hosted tiers.
 
 ### Changed
 

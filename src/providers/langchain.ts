@@ -10,23 +10,41 @@ import type { Serialized } from "@langchain/core/load/serializable";
 import type { BaseMessage } from "@langchain/core/messages";
 import type { LLMResult } from "@langchain/core/outputs";
 import { type HardenOptions, harden } from "../harden";
-import { isRecord } from "../type-guards";
+import { asRecord, isRecord } from "../type-guards";
 import {
   callProvider,
   createShield,
   endWhenSettled,
-  type InputScope,
   jsonText,
   type OutputGuard,
   prefetchWhenSettled,
   type Shield,
+  type ShieldHistoryOptions,
   type ShieldProviderOptions,
   whenSettled,
 } from "./guard";
-import { hardenTextItems, withOverrides } from "./shared";
+import { type InputScope, refuseRedaction } from "./input-guard";
+import {
+  assistantTurn,
+  callNames,
+  contentView,
+  joinParts,
+  latestTurnStart,
+  messageUnit,
+  requestSignal,
+  type ScanPart,
+  type ScanUnit,
+  slots,
+  stringPart,
+  systemUnit,
+  type TurnRole,
+  userTurn,
+} from "./input-scan";
+import { type Found, inputBlockText, readContent } from "./langchain-blocks";
+import { hardenTextItems, joined, list, str, withOverrides } from "./shared";
 import { rewriteSlots, type TextSlot } from "./streaming";
 
-export interface ShieldChatModelOptions extends ShieldProviderOptions {}
+export interface ShieldChatModelOptions extends ShieldHistoryOptions {}
 
 /**
  * The callback handler can't rewrite prompts or streams or hold a response
@@ -104,6 +122,10 @@ function withContent(
     "role",
     "additional_kwargs",
     "response_metadata",
+    "tool_call_id",
+    "status",
+    "artifact",
+    "metadata",
   ]) {
     if (message[key] !== undefined) {
       fields[key] = message[key];
@@ -131,16 +153,133 @@ function hardenMessage(message: unknown, options: HardenOptions): unknown {
     : message;
 }
 
-async function checkMessages(
-  messages: readonly unknown[],
-  input: Pick<InputScope, "check">
-): Promise<void> {
-  for (const message of messages) {
-    const role = roleOf(message);
-    if ((role === "user" || role === "tool") && isRecord(message)) {
-      await input.check(contentText(message.content), role);
+/** Text a message shows the model as its own, in any block shape providers accept. */
+function inputText(content: unknown): string {
+  return typeof content === "string"
+    ? content
+    : joined(list(content).map(inputBlockText));
+}
+
+/** Content blocks through which an AI message calls a tool. */
+const CALL_BLOCKS = new Set([
+  "tool_use",
+  "tool_call",
+  "tool_call_chunk",
+  "invalid_tool_call",
+  "function_call",
+  "custom_tool_call",
+  "functionCall",
+  "input_json_delta",
+]);
+
+function callsTools(message: Record<string, unknown>): boolean {
+  const kwargs = asRecord(message.additional_kwargs) ?? {};
+  return (
+    [
+      message.tool_calls,
+      message.invalid_tool_calls,
+      message.tool_call_chunks,
+      kwargs.tool_calls,
+    ].some((calls) => list(calls).length > 0) ||
+    isRecord(kwargs.function_call) ||
+    isRecord(message.function_call) ||
+    list(message.content).some(
+      (block) =>
+        isRecord(block) &&
+        (CALL_BLOCKS.has(String(block.type)) || isRecord(block.functionCall))
+    )
+  );
+}
+
+function turnRole(message: unknown): TurnRole {
+  const role = roleOf(message);
+  if (!isRecord(message)) {
+    return "other";
+  }
+  if (role === "ai") {
+    return assistantTurn(callsTools(message));
+  }
+  return role === "user" ? userTurn(inputText(message.content)) : "other";
+}
+
+type CallNames = ReturnType<typeof callNames>;
+
+function rememberCalls(message: unknown, names: CallNames): void {
+  if (!isRecord(message)) {
+    return;
+  }
+  for (const call of [...list(message.tool_calls), ...list(message.content)]) {
+    if (isRecord(call) && (call.type === "tool_use" || "args" in call)) {
+      names.add(call.id, call.name);
     }
   }
+}
+
+/** The units of `messages`, and the messages with any redactions applied. */
+function messageUnits(
+  messages: readonly unknown[],
+  tools: boolean,
+  traced = false
+): { units: ScanUnit[]; apply: (target: unknown[]) => unknown[] } {
+  const turn = latestTurnStart(messages.map(turnRole));
+  const names = callNames();
+  const copies = new Map<number, unknown>();
+  const units = messages.flatMap((message, index) => {
+    const role = roleOf(message);
+    rememberCalls(message, names);
+    if (!isRecord(message) || (role !== "user" && role !== "tool")) {
+      return [];
+    }
+    if (role === "tool" && !tools) {
+      return [];
+    }
+    const write = (next: unknown): void => {
+      copies.set(index, withContent(message, next));
+    };
+    const view = contentView<unknown>(
+      message.content,
+      write,
+      isTextBlock,
+      message
+    );
+    const tool = role === "tool";
+    const toolName = tool
+      ? (str(message.name) ?? names.get(message.tool_call_id))
+      : undefined;
+    const { content, commit } = view;
+    let extra: ScanUnit[] = [];
+    if (content) {
+      const found = readContent(content, {
+        tool,
+        names,
+        traced,
+        where: { index, commit, toolName },
+      });
+      view.parts = found.parts;
+      extra = tools ? found.units : [];
+    } else if (tool && isRecord(message.content)) {
+      view.parts = stringPart(jsonText(message.content), write, message);
+    }
+    return [messageUnit(role, view, index, turn, { toolName }), ...extra];
+  });
+  return {
+    units,
+    apply: (target) =>
+      copies.size === 0
+        ? target
+        : target.map((message, i) => copies.get(i) ?? message),
+  };
+}
+
+function systemUnits(messages: readonly unknown[]): ScanUnit[] {
+  return systemUnit(
+    messages
+      .map((m) =>
+        roleOf(m) === "system" && isRecord(m) ? inputText(m.content) : ""
+      )
+      .filter(Boolean)
+      .join("\n")
+  );
 }
 
 /** The system prompt of `messages`: the text of the first system message. */
@@ -527,8 +666,12 @@ function createChatModelShield(options: ShieldChatModelOptions) {
             : message
         )
       : messages;
-    await checkMessages(messages, scope);
-    return { messages: prepared, systemPrompt };
+    const { units, apply } = messageUnits(messages, shield.input.tool);
+    await scope.scan([
+      ...(shield.input.system ? systemUnits(messages) : []),
+      ...units,
+    ]);
+    return { messages: apply(prepared), systemPrompt };
   };
 
   /**
@@ -541,7 +684,7 @@ function createChatModelShield(options: ShieldChatModelOptions) {
     original: Method,
     [messages, callOptions, runManager, ...rest]: unknown[]
   ): Promise<unknown> => {
-    const scope = shield.input.begin();
+    const scope = shield.input.begin(requestSignal(callOptions));
     const prepared = await prepare(messages, scope);
     const active = output.active(prepared.systemPrompt);
     const tokens = active || scope.pending ? muteTokens(runManager) : undefined;
@@ -582,7 +725,7 @@ function createChatModelShield(options: ShieldChatModelOptions) {
     original: Method,
     [messages, callOptions, runManager, ...rest]: unknown[]
   ): AsyncGenerator<unknown> {
-    const scope = shield.input.begin();
+    const scope = shield.input.begin(requestSignal(callOptions));
     const prepared = await prepare(messages, scope);
     const call = (manager: unknown) =>
       original.call(
@@ -755,15 +898,104 @@ export function shieldChatModel<
   return createChatModelShield(options)(model) as T;
 }
 
-/** What a tool returned: a string, a ToolMessage, or anything else as JSON. */
-function toolOutputText(output: unknown): string {
+const isMessageLike = (value: Record<string, unknown>): boolean =>
+  typeof value.getType === "function" ||
+  typeof value._getType === "function" ||
+  "tool_call_id" in value;
+
+const isBlockList = (value: unknown): value is unknown[] =>
+  Array.isArray(value) &&
+  value.length > 0 &&
+  value.every((item) => isRecord(item) && "type" in item);
+
+/** Blocks of a tool's output, with all inline text in `parts`. */
+function readBlocks(content: unknown[], toolName?: string): Found {
+  const { parts, units } = readContent(slots(content), {
+    tool: true,
+    where: { toolName },
+  });
+  return {
+    parts: [...parts, ...units.flatMap((u) => (u.file ? [] : u.parts))],
+    units: units.filter((u) => u.file),
+  };
+}
+
+/** The text of `parts` that aren't attachments, and one unit for those that are. */
+function splitAttachments(
+  parts: ScanPart[],
+  units: ScanUnit[],
+  toolName: string | undefined
+): { text: string; files: ScanUnit[] } {
+  const attached = parts.filter((part) => part.attachment);
+  return {
+    text: joinParts(parts.filter((part) => !part.attachment)),
+    files:
+      attached.length > 0
+        ? [
+            { source: "tool", kind: "tool_result", toolName, parts: attached },
+            ...units,
+          ]
+        : units,
+  };
+}
+
+/** Files in the messages a LangGraph `Command` adds to the state. */
+function commandFound(update: unknown, toolName?: string): Found {
+  const found: Found = { parts: [], units: [] };
+  for (const value of Object.values(asRecord(update) ?? {})) {
+    for (const message of Array.isArray(value) ? value : [value]) {
+      if (isRecord(message) && Array.isArray(message.content)) {
+        const read = readBlocks(message.content, str(message.name) ?? toolName);
+        found.parts.push(...read.parts);
+        found.units.push(...read.units);
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * What a tool returned: a string, a ToolMessage, or anything else as JSON,
+ * with the files it refers to.
+ */
+function toolOutput(
+  output: unknown,
+  toolName: string | undefined
+): { text: string; files: ScanUnit[] } {
   if (typeof output === "string") {
-    return output;
+    return { text: output, files: [] };
   }
-  if (isRecord(output) && "content" in output) {
-    return contentText(output.content);
+  const record = asRecord(output);
+  if (record && "content" in record) {
+    const { content, ...rest } = record;
+    const message = isMessageLike(record);
+    if (message || typeof content === "string" || isBlockList(content)) {
+      const read = Array.isArray(content)
+        ? readBlocks(content, toolName)
+        : { parts: [], units: [] };
+      const { text, files } = Array.isArray(content)
+        ? splitAttachments(read.parts, read.units, toolName)
+        : { text: jsonText(content), files: read.units };
+      return {
+        text: message ? text : joined([text, jsonText(rest)]),
+        files,
+      };
+    }
   }
-  return jsonText(output);
+  // Raw output is read whole, as before, plus the files it carries.
+  const raw = jsonText(output);
+  let read: Found = { parts: [], units: [] };
+  if (isBlockList(output)) {
+    read = readBlocks(output, toolName);
+  } else if (record?.lc_direct_tool_output === true) {
+    read = commandFound(record.update, toolName);
+  }
+  const { text, files } = splitAttachments(
+    read.parts.filter((part) => !raw.includes(part.text)),
+    read.units,
+    toolName
+  );
+  return { text: joined([raw, text]), files };
 }
 
 /** Runs the output guard over a generation without changing it. */
@@ -828,11 +1060,14 @@ export class ShieldCallbackHandler extends BaseCallbackHandler {
   private readonly systemPrompt: string | undefined;
   /** The system prompt of each chat model run in progress, by run id. */
   private readonly systemPrompts = new Map<string, string>();
+  /** The tool of each tool run in progress, by run id. */
+  private readonly toolNames = new Map<string, string>();
 
   constructor(options: ShieldCallbackHandlerOptions = {}) {
     // Errors only reach the run from handlers LangChain awaits, which
     // raiseError turns on.
     super({ raiseError: true });
+    refuseRedaction(options, "ShieldCallbackHandler");
     this.shield = createShield(options);
     this.systemPrompt = options.systemPrompt;
   }
@@ -848,7 +1083,13 @@ export class ShieldCallbackHandler extends BaseCallbackHandler {
     runId: string
   ): Promise<void> {
     for (const group of messages) {
-      await checkMessages(group, this.shield.input);
+      const { input } = this.shield;
+      await input
+        .begin()
+        .scan([
+          ...(input.system ? systemUnits(group) : []),
+          ...messageUnits(group, input.tool, true).units,
+        ]);
     }
     const systemPrompt = systemPromptOf(messages.flat());
     if (systemPrompt) {
@@ -872,13 +1113,66 @@ export class ShieldCallbackHandler extends BaseCallbackHandler {
     this.systemPrompts.delete(runId);
   }
 
-  async handleToolEnd(output: unknown): Promise<void> {
-    await this.shield.input.check(toolOutputText(output), "tool");
+  handleToolStart(
+    tool: Serialized,
+    _input: string,
+    runId: string,
+    _parentRunId?: string,
+    _tags?: string[],
+    _metadata?: Record<string, unknown>,
+    runName?: string
+  ): void {
+    const name = str(runName) ?? str(asRecord(tool)?.name);
+    if (name) {
+      this.toolNames.set(runId, name);
+    }
+  }
+
+  handleToolError(_error: Error, runId: string): void {
+    this.toolNames.delete(runId);
+  }
+
+  async handleToolEnd(output: unknown, runId?: string): Promise<void> {
+    const started = runId === undefined ? undefined : this.toolNames.get(runId);
+    if (runId !== undefined) {
+      this.toolNames.delete(runId);
+    }
+    if (!this.shield.input.tool) {
+      return;
+    }
+    const named = isRecord(output) ? str(output.name) : undefined;
+    const toolName =
+      isRecord(output) && isMessageLike(output)
+        ? (named ?? started)
+        : (started ?? named);
+    const { text, files } = toolOutput(output, toolName);
+    await this.shield.input.begin().scan([
+      {
+        source: "tool",
+        kind: "tool_result",
+        toolName,
+        parts: text ? [{ text, part: output }] : [],
+      },
+      ...files,
+    ]);
   }
 
   async handleRetrieverEnd(documents: DocumentInterface[]): Promise<void> {
-    for (const document of documents) {
-      await this.shield.input.check(document.pageContent, "tool");
-    }
+    await this.shield.input.begin().scan(
+      documents.map((document, index) => ({
+        source: "tool",
+        kind: "document",
+        index,
+        parts: document.pageContent
+          ? [
+              {
+                text: document.pageContent,
+                part: document,
+                partType: "document",
+              },
+            ]
+          : [],
+      }))
+    );
   }
 }

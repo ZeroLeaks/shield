@@ -2,7 +2,8 @@ import {
   type DetectOptions,
   type DetectResult,
   detect,
-  slowDetection,
+  type SlowItem,
+  slowDetectionMany,
 } from "./detect";
 import { ShieldError } from "./errors";
 import { asRecord, hasOwn as hasPin } from "./type-guards";
@@ -55,6 +56,11 @@ export interface ScanToolsOptions extends DetectOptions {
    * reviewed or approved (a "rug pull").
    */
   pins?: ToolPins;
+  /**
+   * How many custom asynchronous detectors `scanToolsAsync` runs at once.
+   * Default 4. Hosted detectors batch their checks instead.
+   */
+  concurrency?: number;
 }
 
 const RE_INVISIBLE_IN_NAME =
@@ -169,6 +175,16 @@ export function pinTools(
   return out;
 }
 
+/** Whether `tool` differs from the definition `pins` holds for its name. */
+export function changedSincePinned(
+  tool: ToolDefinition,
+  pins: ToolPins
+): boolean {
+  const def = unwrap(tool);
+  const name = String(def.name ?? "");
+  return hasPin(pins, name) && pins[name] !== fingerprint(def);
+}
+
 /**
  * Collects the free text a model reads from a JSON schema: descriptions,
  * titles, examples, defaults, enum values, and parameter names, at any depth.
@@ -229,10 +245,27 @@ function entryText(
   }
 }
 
-function toolText(tool: ToolDefinition): string {
+/** The free text a model reads from a tool definition. */
+export function toolDefinitionText(tool: ToolDefinition): string {
   const def = unwrap(tool);
-  const texts = [typeof def.description === "string" ? def.description : ""];
-  schemaText(schemaOf(def), texts);
+  const texts = [
+    typeof def.title === "string" ? def.title : "",
+    typeof def.description === "string" ? def.description : "",
+  ];
+  const schema = schemaOf(def);
+  schemaText(schema, texts);
+  schemaText(def.outputSchema ?? def.output_schema, texts);
+  const annotations = asRecord(def.annotations);
+  if (annotations) {
+    for (const [key, value] of Object.entries(annotations)) {
+      // An input schema kept in annotations was read above.
+      if (value !== schema || key !== "inputSchema") {
+        schemaText(value, texts, 1, true);
+      }
+    }
+  } else {
+    schemaText(def.annotations, texts, 1, true);
+  }
   return texts.filter(Boolean).join("\n");
 }
 
@@ -251,7 +284,12 @@ export function scanTools(
       "ASYNC_DETECTION_REQUIRES_AWAIT"
     );
   }
-  const { maxDescriptionLength = 4000, pins, ...detectOptions } = options;
+  const {
+    maxDescriptionLength = 4000,
+    pins,
+    concurrency: _concurrency,
+    ...detectOptions
+  } = options;
   const counts = new Map<string, number>();
   for (const tool of tools) {
     const name = String(unwrap(tool).name ?? "");
@@ -263,7 +301,7 @@ export function scanTools(
     const name = String(def.name ?? "");
     const description =
       typeof def.description === "string" ? def.description : "";
-    const result = detect(toolText(tool), detectOptions);
+    const result = detect(toolDefinitionText(tool), detectOptions);
 
     const issues: ToolScanResult["issues"] = [];
     if ((counts.get(name) ?? 0) > 1) {
@@ -275,7 +313,7 @@ export function scanTools(
     if (description.length > maxDescriptionLength) {
       issues.push("oversized_description");
     }
-    if (pins && hasPin(pins, name) && pins[name] !== fingerprint(def)) {
+    if (pins && changedSincePinned(tool, pins)) {
       issues.push("changed_since_pinned");
     }
     return { name, result, issues };
@@ -304,14 +342,25 @@ export async function scanToolsAsync(
     ...options,
     channel: options.channel ?? "mcp_description",
   };
+  const { concurrency = 4 } = options;
+  if (!(Number.isInteger(concurrency) && concurrency >= 1)) {
+    throw new ShieldError(
+      "concurrency must be a positive integer.",
+      "SHIELD_INVALID_CONFIGURATION"
+    );
+  }
+  const pending: ToolScanResult[] = [];
+  const items: SlowItem[] = [];
   for (const [index, scan] of scans.tools.entries()) {
-    const text = toolText(tools[index]);
-    if (text) {
-      const pending = slowDetection(text, scan.result, slowOptions);
-      if (pending) {
-        scan.result = await pending;
-      }
+    const input = toolDefinitionText(tools[index]);
+    if (input) {
+      pending.push(scan);
+      items.push({ input, result: scan.result, options: slowOptions });
     }
+  }
+  const results = await slowDetectionMany(items, concurrency);
+  for (const [i, scan] of pending.entries()) {
+    scan.result = results[i];
   }
   return {
     flagged: scans.tools.some(

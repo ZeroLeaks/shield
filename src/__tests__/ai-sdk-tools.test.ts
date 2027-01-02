@@ -156,6 +156,7 @@ describe.each(harnesses)("shieldCheck on AI SDK $version", (sdk) => {
       const check = shieldCheck({
         hosted: {
           apiKey: "zl_live_test_only",
+          maxRetries: 0,
           fetch: vi
             .fn<typeof fetch>()
             .mockResolvedValue(new Response(null, { status: 503 })),
@@ -340,7 +341,13 @@ describe("shieldCheck boundaries", () => {
       await expect(
         execute(
           { text: CLEAN },
-          { hosted: { apiKey: "zl_live_test_only", fetch: fetcher } }
+          {
+            hosted: {
+              apiKey: "zl_live_test_only",
+              fetch: fetcher,
+              maxRetries: 0,
+            },
+          }
         )
       ).rejects.not.toThrow("private-response-marker");
     }

@@ -281,6 +281,7 @@ describe("hosted detection with a channel", () => {
     const detector = createHostedDetector({
       endpoint: ENDPOINT,
       fetch: fetcher,
+      maxRetries: 0,
     });
     const first = await detector
       .detect(TEXT, { channel: "user" })

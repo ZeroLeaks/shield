@@ -601,8 +601,8 @@ describe("createMcpProxy", () => {
     );
 
     expect(h.received("notifications/cancelled")).toEqual([cancelled]);
-    // The late answer is passed on like any message the proxy isn't waiting for; the host ignores it.
-    expect(h.host).toEqual([{ jsonrpc: "2.0", id: 5, result: text("late") }]);
+    // The late answer was never checked, so it is dropped.
+    expect(h.host).toEqual([]);
   });
 
   it("answers requests in flight when the server exits", async () => {

@@ -3,10 +3,12 @@
  * ships in the SDK, which has no runtime dependencies.
  */
 
+import { SHIELD_MODELS, type ShieldModel } from "../hosted";
 import { CONNECTION_ID } from "./receipt";
 
 export type OnDetection = "block" | "warn";
 export type OnFlaggedTools = "drop" | "throw" | "warn";
+export type OnIncompleteCoverage = "block" | "warn" | "allow";
 
 export interface ProxyArgs {
   /** The server command, the first word after `--`. */
@@ -20,6 +22,11 @@ export interface ProxyArgs {
   reportId?: string;
   onDetection: OnDetection;
   onFlaggedTools: OnFlaggedTools;
+  /** Check with the hosted Shield API instead of locally. */
+  hosted?: boolean;
+  model?: ShieldModel;
+  /** What happens to content a hosted check could not cover in full. Default `"block"`. */
+  onIncompleteCoverage?: OnIncompleteCoverage;
 }
 
 export type ParsedArgs =
@@ -32,7 +39,8 @@ export const USAGE = `Usage: zeroleaks-shield mcp-proxy [options] -- <server com
 
 Runs a stdio MCP server behind Shield. Point your MCP host at this command
 instead of the server: tool lists, tool calls, tool results, resources, and
-prompts are checked locally. Reporting is off by default.
+prompts are checked locally unless --hosted is set. Reporting is off by
+default.
 
 Options:
   --policy <file>             JSON tool policy: allow and deny lists, per-tool
@@ -48,6 +56,17 @@ Options:
                               result, resource, or prompt with an injection
   --on-flagged-tools <mode>   drop (default), throw, or warn: what happens to
                               a poisoned or changed tool in tools/list
+  --hosted                    Check with the hosted Shield API, using the key
+                              in ZEROLEAKS_API_KEY. Tool definitions, results,
+                              resources, prompts, and server instructions are
+                              sent to ZeroLeaks. A failed check refuses the
+                              request
+  --model <id>                Hosted model: shield (default), shield-base,
+                              shield-large, or shield-tiered. Requires --hosted
+  --on-incomplete-coverage <mode>
+                              block (default), warn, or allow: what happens
+                              to content a hosted check could not cover in
+                              full. Requires --hosted
   -h, --help                  Show this help
   -v, --version               Show the version
 
@@ -57,6 +76,11 @@ Example:
 
 const ON_DETECTION: readonly OnDetection[] = ["block", "warn"];
 const ON_FLAGGED_TOOLS: readonly OnFlaggedTools[] = ["drop", "throw", "warn"];
+const ON_INCOMPLETE_COVERAGE: readonly OnIncompleteCoverage[] = [
+  "block",
+  "warn",
+  "allow",
+];
 
 /** Options that take a value, by flag. */
 const VALUE_FLAGS = new Set([
@@ -67,6 +91,8 @@ const VALUE_FLAGS = new Set([
   "--report-id",
   "--on-detection",
   "--on-flagged-tools",
+  "--model",
+  "--on-incomplete-coverage",
 ]);
 
 function fail(message: string): ParsedArgs {
@@ -109,11 +135,23 @@ function assign(args: ProxyArgs, flag: string, value: string): string | null {
     case "--log":
       args.logFile = value;
       return null;
+    case "--model":
+      if (!isOneOf(SHIELD_MODELS, value)) {
+        return wrongChoice(flag, value, SHIELD_MODELS);
+      }
+      args.model = value;
+      return null;
     case "--on-detection":
       if (!isOneOf(ON_DETECTION, value)) {
         return wrongChoice(flag, value, ON_DETECTION);
       }
       args.onDetection = value;
+      return null;
+    case "--on-incomplete-coverage":
+      if (!isOneOf(ON_INCOMPLETE_COVERAGE, value)) {
+        return wrongChoice(flag, value, ON_INCOMPLETE_COVERAGE);
+      }
+      args.onIncompleteCoverage = value;
       return null;
     default:
       if (!isOneOf(ON_FLAGGED_TOOLS, value)) {
@@ -137,6 +175,16 @@ function readOption(
   const token = own[index] ?? "";
   const equals = token.indexOf("=");
   const flag = equals === -1 ? token : token.slice(0, equals);
+  if (flag === "--hosted") {
+    if (equals !== -1) {
+      return "--hosted takes no value";
+    }
+    if (args.hosted) {
+      return "--hosted was given more than once";
+    }
+    args.hosted = true;
+    return index;
+  }
   if (!VALUE_FLAGS.has(flag)) {
     return token.startsWith("-")
       ? `unknown option ${JSON.stringify(flag)}`
@@ -151,6 +199,35 @@ function readOption(
     return `${flag} needs a value`;
   }
   return assign(args, flag, value) ?? (equals === -1 ? index + 1 : index);
+}
+
+/** What is wrong with the combination of options, if anything. */
+function conflictIn(args: ProxyArgs): string | undefined {
+  if (args.model && !args.hosted) {
+    return "--model requires --hosted";
+  }
+  if (args.onIncompleteCoverage && !args.hosted) {
+    return "--on-incomplete-coverage requires --hosted";
+  }
+  if (!(args.reportKey || args.reportId)) {
+    return;
+  }
+  if (
+    !(
+      args.reportKey &&
+      args.reportId &&
+      CONNECTION_ID.test(args.reportId) &&
+      args.policyFile
+    )
+  ) {
+    return "Reporting needs --policy, --report-key and a valid --report-id.";
+  }
+  if (args.onDetection !== "block" || args.onFlaggedTools === "warn") {
+    return "Reporting requires blocking mode for detections and flagged tools.";
+  }
+  if ((args.onIncompleteCoverage ?? "block") !== "block") {
+    return "Reporting requires --on-incomplete-coverage block.";
+  }
 }
 
 /**
@@ -190,24 +267,12 @@ export function parseProxyArgs(argv: readonly string[]): ParsedArgs {
   if (!command) {
     return fail('missing the server command after "--"');
   }
-  if (args.reportKey || args.reportId) {
-    if (
-      !(
-        args.reportKey &&
-        args.reportId &&
-        CONNECTION_ID.test(args.reportId) &&
-        args.policyFile
-      )
-    ) {
-      return fail(
-        "Reporting needs --policy, --report-key and a valid --report-id."
-      );
-    }
-    if (args.onDetection !== "block" || args.onFlaggedTools === "warn") {
-      return fail(
-        "Reporting requires blocking mode for detections and flagged tools."
-      );
-    }
+  if (args.model && !args.hosted) {
+    return fail("--model requires --hosted");
+  }
+  const conflict = conflictIn(args);
+  if (conflict) {
+    return fail(conflict);
   }
   args.command = command;
   args.commandArgs = commandArgs;

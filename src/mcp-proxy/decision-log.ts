@@ -25,11 +25,18 @@ export interface Decision {
   tool?: string;
   /** The prompt's name, for prompt decisions. */
   prompt?: string;
-  /** What matched: detection categories, tool issues, finding kinds, or schema violations by path and keyword. */
+  /**
+   * What matched: detection categories, tool issues, finding kinds, or
+   * schema violations by path and keyword. With `detection_failed`: the
+   * error code, `http:<status>`, and the API's own code.
+   */
   ids?: string[];
   /** The risk detection gave an injection. */
   risk?: string;
-  /** With an allowed `tool_list`: how many tools the host was given. */
+  /**
+   * With an allowed `tool_list`: how many tools the host was given. With
+   * `incomplete_coverage` on a list: how many tools were partly checked.
+   */
   count?: number;
 }
 

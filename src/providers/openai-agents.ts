@@ -12,12 +12,17 @@
  * doesn't import the SDK.
  */
 
+import type { ShieldChannel } from "../channels";
 import type { DetectResult } from "../detect";
 import type { BlockedFinding, InjectionSource } from "../errors";
+import { isHostedResult } from "../hosted-result";
 import type { ToolPolicy, ToolPolicyDecision } from "../policy";
-import { isNonEmptyString, isRecord } from "../type-guards";
-import { createShield, jsonText, type ShieldProviderOptions } from "./guard";
-import { joined, list, resourceText } from "./shared";
+import { isNonEmptyString } from "../type-guards";
+import { inputUnits, toolOutputUnits, withFileText } from "./agents-content";
+import { createShield, type ShieldProviderOptions } from "./guard";
+import { refuseRedaction } from "./input-guard";
+import { type ScanUnit, validChannel } from "./input-scan";
+import { str } from "./shared";
 
 /** What the input and tool output guardrails put in `outputInfo`. */
 export interface ShieldInjectionInfo {
@@ -25,7 +30,7 @@ export interface ShieldInjectionInfo {
   detected: boolean;
   /** Where the first injection was found: a user message, or a tool output. */
   source?: InjectionSource;
-  /** Detection's result for the text with the first injection: risk, matched categories and patterns, and score. Never the text. */
+  /** Detection's result for the text with the first injection: risk, matched categories and patterns, and score. Never the text: hosted spans keep their offsets and lose their `text`. */
   result?: DetectResult;
 }
 
@@ -119,8 +124,22 @@ export interface ShieldToolPolicyGuardrail {
 
 type InjectionOptions = Pick<
   ShieldProviderOptions,
-  "detect" | "scanToolResults" | "onDetection" | "onInjectionDetected"
->;
+  | "detect"
+  | "scanToolResults"
+  | "onDetection"
+  | "onInjectionDetected"
+  | "resolveChannel"
+  | "toolChannels"
+  | "contentChannels"
+  | "onIncompleteCoverage"
+  | "onCoverageWarning"
+  | "loadFileText"
+> & {
+  /** The channel for every text this guardrail checks, such as `agent_message` for an agent used as a tool. */
+  channel?: ShieldChannel;
+  /** Cancels detection in progress. */
+  signal?: AbortSignal;
+};
 
 export interface ShieldInputGuardrailOptions extends InjectionOptions {
   /** The guardrail's name, which the SDK shows in errors and traces. Default: `"shield_input"`. */
@@ -213,117 +232,13 @@ const TOOL_OUTPUT_REJECTED =
 const TOOL_INPUT_REJECTED =
   "This tool call was blocked because Shield found a credential, an exfiltration link, a canary, or system prompt text in its arguments.";
 
-const TEXT_PARTS = new Set(["text", "input_text", "output_text"]);
-
-/** Parts that carry media, and the fields that hold it: the SDK's and MCP's. */
-const MEDIA_PARTS = new Map<string, readonly string[]>([
-  ["image", ["image", "data"]],
-  ["input_image", ["image"]],
-  ["file", ["file"]],
-  ["input_file", ["file"]],
-  ["audio", ["audio", "data"]],
-  ["computer_screenshot", ["data"]],
-]);
-
-function isMedia(part: Record<string, unknown>): boolean {
-  const fields =
-    typeof part.type === "string" ? MEDIA_PARTS.get(part.type) : undefined;
-  return fields?.some((field) => field in part) ?? false;
-}
-
-/**
- * Text of a content part: a text part, an MCP embedded resource, or an MCP
- * resource link's title and description. Empty for media, `undefined` for
- * anything else.
- */
-function partText(part: Record<string, unknown>): string | undefined {
-  if (TEXT_PARTS.has(String(part.type)) && typeof part.text === "string") {
-    return part.text;
+/** `result` without the passages hosted spans quote. */
+function withoutSpanText(result: DetectResult): DetectResult {
+  if (!(isHostedResult(result) && result.shield.spans)) {
+    return result;
   }
-  if (part.type === "resource") {
-    return resourceText(part.resource);
-  }
-  if (part.type === "resource_link") {
-    return joined([part.title, part.description].filter(isNonEmptyString));
-  }
-  return isMedia(part) ? "" : undefined;
-}
-
-function itemText(item: unknown): string {
-  if (typeof item === "string") {
-    return item;
-  }
-  return (isRecord(item) ? partText(item) : undefined) ?? jsonText(item);
-}
-
-/**
- * Text of what a function tool returned: a string, a content part or MCP
- * content block, a list of those, or the string values of anything else, up
- * to 64KB. Images, files, and audio are not read.
- */
-function toolOutputText(output: unknown): string {
-  return Array.isArray(output)
-    ? joined(output.map(itemText))
-    : itemText(output);
-}
-
-/** Text of a user message's content: a string, or its text parts. */
-function contentText(content: unknown): string {
-  if (typeof content === "string") {
-    return content;
-  }
-  return joined(
-    list(content).map((part) =>
-      isRecord(part) &&
-      TEXT_PARTS.has(String(part.type)) &&
-      typeof part.text === "string"
-        ? part.text
-        : ""
-    )
-  );
-}
-
-/** Text of a tool result item in the input list. Empty for any other item. */
-function toolItemText(item: Record<string, unknown>): string {
-  switch (item.type) {
-    case "function_call_result":
-      return toolOutputText(item.output);
-    case "shell_call_output":
-      return joined(
-        list(item.output).map((out) =>
-          isRecord(out)
-            ? joined([out.stdout, out.stderr].filter(isNonEmptyString))
-            : ""
-        )
-      );
-    case "apply_patch_call_output":
-    case "program_output":
-    case "hosted_tool_call":
-      return typeof item.output === "string" ? item.output : "";
-    default:
-      return "";
-  }
-}
-
-/** The text in a run's input to check, and where it came from. */
-function* inputTexts(input: unknown): Generator<[string, InjectionSource]> {
-  if (typeof input === "string") {
-    yield [input, "user"];
-    return;
-  }
-  for (const item of list(input)) {
-    if (!isRecord(item)) {
-      continue;
-    }
-    if (item.role === "user") {
-      yield [contentText(item.content), "user"];
-      continue;
-    }
-    const text = toolItemText(item);
-    if (text) {
-      yield [text, "tool"];
-    }
-  }
+  const spans = result.shield.spans.map(({ text: _text, ...span }) => span);
+  return { ...result, shield: { ...result.shield, spans } } as DetectResult;
 }
 
 function instructionsOf(agent: AgentLike): string | undefined {
@@ -344,32 +259,55 @@ function parseArguments(args: unknown): unknown {
 
 /** Creates the detection the input and tool output guardrails share. */
 function createInjectionCheck(options: InjectionOptions) {
+  refuseRedaction(options, "An Agents guardrail");
+  const fixedChannel =
+    options.channel === undefined
+      ? undefined
+      : validChannel(options.channel, "channel");
   const { input } = createShield({
     detect: options.detect,
     scanToolResults: options.scanToolResults,
     onDetection: options.onDetection,
     onInjectionDetected: options.onInjectionDetected,
+    resolveChannel: options.resolveChannel,
+    toolChannels: options.toolChannels,
+    contentChannels: options.contentChannels,
+    onIncompleteCoverage: options.onIncompleteCoverage,
+    onCoverageWarning: options.onCoverageWarning,
+    loadFileText: options.loadFileText,
     harden: false,
     sanitize: false,
     output: false,
   });
   const blocking = (options.onDetection ?? "block") === "block";
+  // Every file is checked as tool output, and `inspectUnit` loads none.
+  const loadFile = input.tool ? options.loadFileText : undefined;
 
   /**
    * Checks each text in turn and returns what the first injection was, and
    * whether to trip. In block mode it stops at the first injection.
    */
   return async (
-    texts: Iterable<[string, InjectionSource]>
+    found: ScanUnit[]
   ): Promise<{ trip: boolean; info: ShieldInjectionInfo }> => {
     let info: ShieldInjectionInfo = { detected: false };
-    for (const [text, source] of texts) {
-      const result = await input.inspect(text, source);
+    const loaded = await withFileText(found, loadFile);
+    const units = fixedChannel
+      ? loaded.map((u) => ({ ...u, fixedChannel }))
+      : loaded;
+    const scope = input.begin(options.signal);
+    scope.prefetch(units);
+    for (const current of units) {
+      const result = (await scope.inspectUnit(current))?.result;
       if (!result?.detected) {
         continue;
       }
       if (!info.detected) {
-        info = { detected: true, source, result };
+        info = {
+          detected: true,
+          source: current.source,
+          result: withoutSpanText(result),
+        };
       }
       if (blocking) {
         break;
@@ -484,7 +422,7 @@ export function shieldInputGuardrail(
     name: options.name ?? "shield_input",
     runInParallel: options.runInParallel ?? false,
     async execute({ input }) {
-      const { trip, info } = await check(inputTexts(input));
+      const { trip, info } = await check(inputUnits(input));
       return { tripwireTriggered: trip, outputInfo: info };
     },
   };
@@ -551,7 +489,9 @@ export function shieldToolOutputGuardrail<TContext = unknown>(
     type: "tool_output",
     name: options.name ?? "shield_tool_output",
     async run({ output, toolCall, context }) {
-      const { trip, info } = await check([[toolOutputText(output), "tool"]]);
+      const { trip, info } = await check(
+        toolOutputUnits(output, str(toolCall?.name))
+      );
       if (options.policy) {
         const policy = resolvePolicy(options.policy, context);
         if (toolCall) {

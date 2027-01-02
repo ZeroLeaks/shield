@@ -6,18 +6,46 @@
 import { type HardenOptions, harden } from "../harden";
 import { isRecord } from "../type-guards";
 import {
+  derivedPart,
+  eachChild,
+  type Holder,
+  holderAt,
+} from "./content-blocks";
+import {
   callProvider,
   createShield,
   endWhenSettled,
-  type InputGuard,
-  type InputScope,
   jsonText,
   type OutputGuard,
   prefetchWhenSettled,
-  type ShieldProviderOptions,
+  type ShieldHistoryOptions,
   whenSettled,
 } from "./guard";
-import { decodeTextBlob, hardenTextItems, withOverrides } from "./shared";
+import type { InputGuard, InputScope } from "./input-guard";
+import {
+  assistantTurn,
+  attachments,
+  fileUnit,
+  latestTurnStart,
+  REDACTED,
+  requestSignal,
+  type ScanPart,
+  type ScanUnit,
+  slots,
+  stringPart,
+  systemUnit,
+  type TurnRole,
+  userTurn,
+} from "./input-scan";
+import {
+  dataUrlText,
+  decodeTextBlob,
+  fileText,
+  hardenTextItems,
+  joined,
+  str,
+  withOverrides,
+} from "./shared";
 import {
   chunkedReplay,
   createSlotSanitizer,
@@ -26,7 +54,7 @@ import {
   type TextSlot,
 } from "./streaming";
 
-export interface ShieldGoogleGenAIOptions extends ShieldProviderOptions {}
+export interface ShieldGoogleGenAIOptions extends ShieldHistoryOptions {}
 
 interface Part {
   text?: unknown;
@@ -158,50 +186,266 @@ function hardenInstruction(
   return text ? withItemText(instruction, harden(text, options)) : instruction;
 }
 
-/** Text of inline data sent as a text document, up to 64KB. */
-function inlineText(blob: unknown): string {
-  return isRecord(blob) ? decodeTextBlob(blob.data, blob.mimeType) : "";
+type Fields = Record<string, unknown>;
+
+/**
+ * The values of a field the SDK forwards as given. The API accepts both
+ * its camelCase and its snake_case name.
+ */
+function spellings(holder: Fields, camel: string, snake: string): unknown[] {
+  return [...new Set([holder[camel], holder[snake]])].filter(
+    (value) => value !== undefined && value !== null
+  );
 }
 
-/** Text the model reads from outside the conversation: tool results and inline text documents. */
-function externalText(part: unknown): string {
-  if (!isRecord(part)) {
+function strings(holder: Fields, camel: string, snake: string): string[] {
+  return spellings(holder, camel, snake).flatMap((value) => str(value) ?? []);
+}
+
+/** Types whose inline data earlier versions already checked in full. */
+const RE_CHECKED_BEFORE = /^(text\/|application\/(json|xml)\b)/i;
+
+const checkedBefore = (blob: Fields): boolean =>
+  typeof blob.mimeType === "string" &&
+  typeof blob.data === "string" &&
+  RE_CHECKED_BEFORE.test(blob.mimeType);
+
+/** Text of inline data sent as a text document. */
+function inlineText(blob: unknown): string {
+  if (!isRecord(blob)) {
     return "";
   }
-  if (isRecord(part.functionResponse)) {
-    return jsonText(part.functionResponse.response);
-  }
-  return inlineText(part.inlineData);
-}
-
-async function checkParts(
-  parts: unknown,
-  input: Pick<InputScope, "check">
-): Promise<void> {
-  if (!Array.isArray(parts)) {
-    return;
-  }
-  for (const part of parts) {
-    const text = externalText(part);
+  for (const mediaType of strings(blob, "mimeType", "mime_type")) {
+    // `fileText` also reads the URL-safe base64 the API accepts.
+    const text =
+      fileText(blob.data, mediaType) || decodeTextBlob(blob.data, mediaType);
     if (text) {
-      await input.check(text, "tool");
+      return text;
     }
+  }
+  return "";
+}
+
+interface FileData {
+  url?: string;
+  filename?: string;
+  mediaType?: string;
+  /** Text the URI itself carries. */
+  inline: string;
+}
+
+/** The text in a `data:` URI given as `fileUri`. */
+function uriText(uri: string, mediaType: string | undefined): string {
+  const text = dataUrlText(uri);
+  if (text || !uri.includes(",")) {
+    return text;
+  }
+  try {
+    return new URL(uri).protocol === "data:" ? fileText(uri, mediaType) : "";
+  } catch {
+    return "";
   }
 }
 
-async function checkContents(
-  contents: unknown,
-  input: InputScope
-): Promise<void> {
-  for (const content of toContents(contents)) {
-    const parts = content.parts ?? [];
-    if ((content.role ?? "user") === "user") {
-      await input.check(parts.map(partText).filter(Boolean).join("\n"), "user");
+function readFileData(file: unknown): FileData[] {
+  if (!isRecord(file)) {
+    return [];
+  }
+  const [mediaType] = strings(file, "mimeType", "mime_type");
+  const filename = str(joined(strings(file, "displayName", "display_name")));
+  const urls: (string | undefined)[] = strings(file, "fileUri", "file_uri");
+  return (urls.length > 0 ? urls : [undefined]).map((url, i) => ({
+    url,
+    filename: i === 0 ? filename : undefined,
+    mediaType,
+    inline: url ? uriText(url, mediaType) : "",
+  }));
+}
+
+const redactedPart = (): Part => ({ text: REDACTED });
+
+function redactedBlob(): Fields {
+  return { mimeType: "text/plain", data: btoa(REDACTED) };
+}
+
+const redactedResponsePart = (): Fields => ({ inlineData: redactedBlob() });
+
+function fileDataUnits(
+  file: FileData,
+  part: unknown,
+  replace: () => void,
+  where: Pick<ScanUnit, "index" | "commit" | "history" | "toolName"> & {
+    kind?: "tool_result";
+  }
+): ScanUnit[] {
+  const { url, filename, mediaType, inline } = file;
+  return fileUnit(inline, { url, filename, mediaType, part }, replace, {
+    ...where,
+    partType: "fileData",
+  });
+}
+
+/** The units of a function response: its text, and the files it refers to. */
+function responseUnits(
+  holder: Holder,
+  where: Pick<ScanUnit, "index" | "commit" | "history">
+): ScanUnit[] {
+  const response = holder.get().functionResponse as Fields;
+  const toolName = str(response.name);
+  const inner: Holder = {
+    get: () => holder.get().functionResponse as Fields,
+    set: (next) => holder.set({ ...holder.get(), functionResponse: next }),
+  };
+  const files: ScanUnit[] = [];
+  const nested = (child: Holder): ScanPart[] => {
+    const part = child.get();
+    const blobs = spellings(part, "inlineData", "inline_data");
+    const referenced = spellings(part, "fileData", "file_data").flatMap(
+      readFileData
+    );
+    for (const file of referenced) {
+      if (!file.inline) {
+        files.push(
+          ...fileDataUnits(
+            file,
+            part,
+            () => child.set(redactedResponsePart()),
+            { ...where, toolName, kind: "tool_result" }
+          )
+        );
+      }
     }
-    if (input.tool) {
-      await checkParts(parts, input);
+    return attachments(
+      derivedPart(
+        child,
+        joined([
+          ...blobs.map(inlineText),
+          ...referenced.map((file) =>
+            joined([file.filename ?? "", file.inline])
+          ),
+        ]),
+        redactedResponsePart,
+        "functionResponse"
+      )
+    );
+  };
+  const parts = [
+    ...derivedPart(
+      inner,
+      jsonText(response.response),
+      (current) => ({ ...current, response: { output: REDACTED } }),
+      "functionResponse"
+    ),
+    ...eachChild(inner, "parts", nested),
+  ];
+  return [
+    { ...where, source: "tool", kind: "tool_result", toolName, parts },
+    ...files,
+  ];
+}
+
+/** Text the model reads from outside the conversation: tool results and text documents. */
+function externalUnits(
+  holder: Holder,
+  where: Pick<ScanUnit, "index" | "commit" | "history">
+): ScanUnit[] {
+  const part = holder.get();
+  if (isRecord(part.functionResponse)) {
+    return responseUnits(holder, where);
+  }
+  const replace = (): void => holder.set(redactedPart());
+  if (isRecord(part.inlineData)) {
+    const blob = part.inlineData;
+    return fileUnit(
+      inlineText(blob),
+      { mediaType: strings(blob, "mimeType", "mime_type")[0], part },
+      replace,
+      { ...where, partType: "inlineData", full: checkedBefore(blob) }
+    );
+  }
+  return readFileData(part.fileData).flatMap((file) => {
+    const units = fileDataUnits(file, part, replace, where);
+    if (file.filename && units[0]) {
+      units[0].parts = attachments([
+        { ...units[0].parts[0], text: joined([file.filename, file.inline]) },
+      ]);
+    }
+    return units;
+  });
+}
+
+const isUserTurn = (content: Content): boolean =>
+  (content.role ?? "user") === "user";
+
+const isFunctionCall = (part: unknown): boolean =>
+  isRecord(part) && isRecord(part.functionCall);
+
+function turnRole(content: Content): TurnRole {
+  const parts = content.parts ?? [];
+  return isUserTurn(content)
+    ? userTurn(parts.map(partText).join("\n"))
+    : assistantTurn(parts.some(isFunctionCall));
+}
+
+/** `contents` in the shape it came in, with the rewritten turns in place. */
+function withTurns(contents: unknown, turns: Content[]): unknown {
+  if (Array.isArray(contents)) {
+    if (!isContent(contents[0])) {
+      return turns[0].parts;
+    }
+    let at = 0;
+    return contents.map((c) => (isContent(c) ? turns[at++] : c));
+  }
+  return isContent(contents) ? turns[0] : turns[0].parts?.[0];
+}
+
+/**
+ * The units of `contents`. Redactions go to a copy, which `rewritten`
+ * returns in place of the original.
+ */
+function contentUnits(
+  contents: unknown,
+  tools: boolean
+): { units: ScanUnit[]; rewritten: () => unknown } {
+  const turns = toContents(contents);
+  const turn = latestTurnStart(turns.map(turnRole));
+  let copies: Content[] | undefined;
+  const units: ScanUnit[] = [];
+  for (const [index, content] of turns.entries()) {
+    const parts = slots<unknown>(content.parts ?? []);
+    const commit = (): void => {
+      copies ??= [...turns];
+      copies[index] = { ...content, parts: parts.value() as Part[] };
+    };
+    const holders = parts
+      .value()
+      .flatMap((part, i) => (isRecord(part) ? [holderAt(parts, i)] : []));
+    if (isUserTurn(content)) {
+      units.push({
+        source: "user",
+        kind: "message",
+        index,
+        history: index < turn,
+        commit,
+        parts: holders.flatMap((holder) =>
+          stringPart(
+            partText(holder.get()),
+            (text) => holder.set({ ...holder.get(), text }),
+            holder.get(),
+            "text"
+          )
+        ),
+      });
+    }
+    if (tools) {
+      for (const holder of holders) {
+        units.push(...externalUnits(holder, { index, commit, history: true }));
+      }
     }
   }
+  const rewritten = (): unknown =>
+    copies ? withTurns(contents, copies) : contents;
+  return { units, rewritten };
 }
 
 function isCallableTool(tool: unknown): tool is CallableTool {
@@ -212,12 +456,28 @@ function isCallableTool(tool: unknown): tool is CallableTool {
  * `tool` with the results of `callTool` checked before the SDK sends them
  * to the model, as it does during automatic function calling.
  */
-function guardCallableTool(tool: CallableTool, input: InputGuard): object {
+function guardCallableTool(
+  tool: CallableTool,
+  input: InputGuard,
+  signal?: AbortSignal
+): object {
   return withOverrides(tool, {
     callTool: async (calls: unknown) => {
       const parts = await tool.callTool(calls);
-      await checkParts(parts, input);
-      return parts;
+      if (!Array.isArray(parts)) {
+        return parts;
+      }
+      const target = slots<unknown>(parts);
+      await input
+        .begin(signal, true)
+        .scan(
+          parts.flatMap((part, i) =>
+            isRecord(part)
+              ? externalUnits(holderAt(target, i), { history: true })
+              : []
+          )
+        );
+      return target.value();
     },
   });
 }
@@ -411,9 +671,13 @@ export function shieldGoogleGenAI<
   const { models } = ai;
   const tools = new WeakMap<object, object>();
 
-  const guardTool = (tool: CallableTool): object => {
+  const guardTool = (tool: CallableTool, signal?: AbortSignal): object => {
     if (!shield.input.tool) {
       return tool;
+    }
+    if (signal) {
+      // The signal belongs to this request alone.
+      return guardCallableTool(tool, shield.input, signal);
     }
     let guarded = tools.get(tool);
     if (!guarded) {
@@ -427,7 +691,11 @@ export function shieldGoogleGenAI<
    * Callable tools with their results checked, and, while a verdict is
    * pending, their calls held until it is in.
    */
-  const guardTools = (list: unknown, scope: InputScope): unknown => {
+  const guardTools = (
+    list: unknown,
+    scope: InputScope,
+    signal: AbortSignal | undefined
+  ): unknown => {
     const hold = scope.pending;
     if (!(Array.isArray(list) && (shield.input.tool || hold))) {
       return list;
@@ -436,7 +704,7 @@ export function shieldGoogleGenAI<
       if (!isCallableTool(tool)) {
         return tool;
       }
-      const guarded = guardTool(tool);
+      const guarded = guardTool(tool, signal);
       return hold ? holdCallableTool(guarded as CallableTool, scope) : guarded;
     });
   };
@@ -455,15 +723,27 @@ export function shieldGoogleGenAI<
     if (config && shield.harden && instruction !== undefined) {
       config.systemInstruction = hardenInstruction(instruction, shield.harden);
     }
-    await checkContents(params.contents, scope);
+    const { units, rewritten } = contentUnits(
+      params.contents,
+      shield.input.tool
+    );
+    await scope.scan([
+      ...(shield.input.system ? systemUnit(systemText(instruction)) : []),
+      ...units,
+    ]);
+    if (rewritten() !== params.contents) {
+      params.contents = rewritten();
+    }
     if (config?.tools !== undefined) {
-      config.tools = guardTools(config.tools, scope);
+      config.tools = guardTools(config.tools, scope, requestSignal(config));
     }
     return { params, systemPrompt };
   };
 
   const generateContent: Method = async (request, ...rest) => {
-    const scope = shield.input.begin();
+    const scope = shield.input.begin(
+      requestSignal(isRecord(request) ? request.config : undefined)
+    );
     const { params, systemPrompt } = await prepare(request, scope);
     const response = await callProvider(scope, () =>
       models.generateContent(params, ...rest)
@@ -476,7 +756,9 @@ export function shieldGoogleGenAI<
   };
 
   const generateContentStream: Method = async (request, ...rest) => {
-    const scope = shield.input.begin();
+    const scope = shield.input.begin(
+      requestSignal(isRecord(request) ? request.config : undefined)
+    );
     const { params, systemPrompt } = await prepare(request, scope);
     const stream = await callProvider(scope, () =>
       models.generateContentStream(params, ...rest)
